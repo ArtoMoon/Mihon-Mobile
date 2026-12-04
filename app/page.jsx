@@ -906,7 +906,15 @@ export default function HeliosApp() {
       await tauriInvoke("download_and_install_update", {
         downloadUrl: updateInfo.download_url,
       });
-      showToast("Kurulum başlatıldı, Mihon kapanıyor...");
+      if (String(updateInfo.download_url).toLowerCase().endsWith(".apk")) {
+        // Telefonda APK tarayıcıda iner; kurulumu kullanıcı bildirimden başlatır
+        showToast("İndirme başladı. Bitince dosyaya dokunup kur.");
+        setIsInstallingUpdate(false);
+        setUpdateProgress(null);
+        setIsUpdateModalOpen(false);
+      } else {
+        showToast("Kurulum başlatıldı, Mihon kapanıyor...");
+      }
     } catch (err) {
       setUpdateError(String(err?.message || err));
       setUpdateProgress(null);
@@ -944,7 +952,7 @@ export default function HeliosApp() {
         setUpdateError("");
         setIsUpdateModalOpen(true);
       } else {
-        showToast(`Mihon güncel (v${info?.current_version || "2.2.1"})`);
+        showToast(`Mihon güncel (v${info?.current_version || ""})`);
       }
     } catch (err) {
       showToast(`Güncelleme kontrolü başarısız: ${err?.message || err}`, true);
@@ -1745,6 +1753,52 @@ export default function HeliosApp() {
 
   const effectiveDuration = duration || currentTrack?.duration_sec || 0;
   const displayedTime = isSeeking ? seekPreview : currentTime;
+
+  // ===== Telefon: arka planda çalma, bildirim ve kilit ekranı kontrolleri =====
+  // Bildirimdeki / kulaklıktaki tuşlar MainActivity → window.__mihonMedia ile buraya gelir.
+  const mediaActionsRef = useRef({});
+  mediaActionsRef.current = { togglePlayPause, handlePrev, handleNext, seekToSeconds };
+  useEffect(() => {
+    window.__mihonMedia = (action) => {
+      const a = mediaActionsRef.current;
+      const audio = audioRef.current;
+      if (action === "play") {
+        if (audio && audio.src && audio.paused) audio.play().catch(() => {});
+        else if (!audio?.src) a.togglePlayPause?.();
+      } else if (action === "pause") {
+        audio?.pause();
+      } else if (action === "next") {
+        a.handleNext?.(true);
+      } else if (action === "prev") {
+        a.handlePrev?.();
+      } else if (typeof action === "string" && action.startsWith("seek:")) {
+        const ms = Number(action.slice(5));
+        if (Number.isFinite(ms)) a.seekToSeconds?.(ms / 1000);
+      }
+    };
+    return () => {
+      delete window.__mihonMedia;
+    };
+  }, []);
+
+  const isAndroidApp =
+    typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent || "");
+  // Konumu 15 saniyede bir ve her ileri/geri sarmada tazele (bildirim çubuğu kaymasın)
+  const mediaPosBucket = Math.floor((currentTime || 0) / 15);
+  useEffect(() => {
+    if (!isAndroidApp || !currentTrack) return;
+    tauriInvoke("media_session_update", {
+      state: {
+        title: currentTrack.title || "",
+        artist: currentTrack.artist || "",
+        artwork: currentTrack.thumbnail || null,
+        playing: !!isPlaying,
+        positionMs: Math.round((audioRef.current?.currentTime || currentTime || 0) * 1000),
+        durationMs: Math.round((effectiveDuration || 0) * 1000),
+      },
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAndroidApp, currentTrack?.id, isPlaying, effectiveDuration, mediaPosBucket]);
   const seekPercent =
     effectiveDuration > 0
       ? Math.min(100, Math.max(0, (displayedTime / effectiveDuration) * 100))
@@ -1855,7 +1909,8 @@ export default function HeliosApp() {
     if (isFullscreenStage) {
       scrollContainer(fullscreenLyricsRef.current);
     }
-  }, [activeLyricIndex, activeView]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeLyricIndex, activeView, isFullscreenStage, lyricsData.synced]);
 
   const [discoveryIdx, setDiscoveryIdx] = useState(0);
   const [artistPageIdx, setArtistPageIdx] = useState(0);
@@ -1872,6 +1927,7 @@ export default function HeliosApp() {
   }, []);
   const [isWindowFullscreen, setIsWindowFullscreen] = useState(false);
   const fullscreenLyricsRef = useRef(null);
+
   const healedTrackIdsRef = useRef(new Set());
 
   const healTruncatedTrack = useCallback(
@@ -1959,6 +2015,62 @@ export default function HeliosApp() {
   const [activeGenreId, setActiveGenreId] = useState("all");
   const [playlistFilter, setPlaylistFilter] = useState("");
   const [hasSearched, setHasSearched] = useState(false);
+
+  // Geri gezinme: açılan sayfaları (sanatçı, albüm, liste...) sırayla hatırlar.
+  // Ekrandaki geri tuşu ve Android'in geri tuşu (MainActivity → window.__mihonBack) bunu kullanır.
+  const viewStackRef = useRef([]);
+  const prevViewRef = useRef(activeView);
+  const goingBackRef = useRef(false);
+  const [viewStackSize, setViewStackSize] = useState(0);
+  useEffect(() => {
+    const prev = prevViewRef.current;
+    if (prev === activeView) return;
+    prevViewRef.current = activeView;
+    if (goingBackRef.current) {
+      goingBackRef.current = false;
+      return;
+    }
+    viewStackRef.current = [...viewStackRef.current, prev].slice(-30);
+    setViewStackSize(viewStackRef.current.length);
+  }, [activeView]);
+
+  const goBack = useCallback(() => {
+    if (isFullscreenStage) {
+      setIsFullscreenStage(false);
+      return true;
+    }
+    const stack = viewStackRef.current;
+    if (stack.length > 0) {
+      const target = stack[stack.length - 1];
+      viewStackRef.current = stack.slice(0, -1);
+      setViewStackSize(viewStackRef.current.length);
+      goingBackRef.current = true;
+      setActiveView(target);
+      mainScrollRef.current?.scrollTo({ top: 0 });
+      return true;
+    }
+    if (activeView === "home" && hasSearched) {
+      setHasSearched(false);
+      setSearchQuery("");
+      return true;
+    }
+    if (activeView !== "home") {
+      goingBackRef.current = true;
+      setActiveView("home");
+      return true;
+    }
+    return false;
+  }, [isFullscreenStage, activeView, hasSearched]);
+
+  const goBackRef = useRef(goBack);
+  goBackRef.current = goBack;
+  useEffect(() => {
+    window.__mihonBack = () => goBackRef.current();
+    return () => {
+      delete window.__mihonBack;
+    };
+  }, []);
+  const canGoBack = viewStackSize > 0 || activeView !== "home" || hasSearched;
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
 
   const handleResetAllData = useCallback(async () => {
@@ -2398,8 +2510,18 @@ export default function HeliosApp() {
           {/* Üst Sade Çubuk */}
           <header
             data-tauri-drag-region
-            className="h-16 px-4 md:px-8 pt-[env(safe-area-inset-top)] box-content md:box-border md:pt-0 flex items-center justify-between gap-4 shrink-0"
+            className="h-16 px-4 md:px-8 pt-[env(safe-area-inset-top)] box-content md:box-border md:pt-0 flex items-center justify-between gap-2 md:gap-4 shrink-0"
           >
+            {canGoBack && (
+              <button
+                type="button"
+                onClick={goBack}
+                aria-label="Geri"
+                className="md:hidden -ml-1.5 w-10 h-11 shrink-0 flex items-center justify-center rounded-full text-[#d4cfe3] active:bg-white/[0.08]"
+              >
+                <ChevronLeft size={24} />
+              </button>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -2522,8 +2644,8 @@ export default function HeliosApp() {
                         Sanatçı
                       </span>
                       <button
-                        onClick={() => setActiveView("home")}
-                        className="text-xs text-[#9890ad] hover:text-white"
+                        onClick={goBack}
+                        className="hidden md:inline text-xs text-[#9890ad] hover:text-white"
                       >
                         ← Geri
                       </button>
@@ -2588,8 +2710,8 @@ export default function HeliosApp() {
                       {albumPage.kind || "Albüm"}
                     </span>
                     <button
-                      onClick={() => setActiveView("artist")}
-                      className="text-xs text-[#9890ad] hover:text-white"
+                      onClick={goBack}
+                      className="hidden md:inline text-xs text-[#9890ad] hover:text-white"
                     >
                       ← Geri
                     </button>
@@ -2973,6 +3095,33 @@ export default function HeliosApp() {
                       <ChevronRight size={18} className="text-[#a39cb8]" />
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    onClick={handleCheckOrInstallUpdate}
+                    disabled={isCheckingUpdate}
+                    className="flex items-center gap-3.5 min-h-[68px] text-left disabled:opacity-60"
+                  >
+                    <span className="w-14 h-14 rounded-xl bg-white/[0.05] flex items-center justify-center shrink-0">
+                      {isCheckingUpdate ? (
+                        <Loader2 size={22} className="animate-spin text-[#a78bfa]" />
+                      ) : (
+                        <Download size={22} className={updateInfo?.has_update ? "text-emerald-300" : "text-[#d4cfe3]"} />
+                      )}
+                    </span>
+                    <span className="flex-1 min-w-0 flex flex-col">
+                      <span className="text-[15px] font-semibold text-[#f6f4fb]">
+                        {updateInfo?.has_update ? "Güncelleme var" : "Güncellemeleri kontrol et"}
+                      </span>
+                      <span className="text-[13px] text-[#a39cb8]">
+                        {updateInfo?.has_update
+                          ? `v${updateInfo.current_version} → v${updateInfo.latest_version}`
+                          : updateInfo?.current_version
+                          ? `Sürüm v${updateInfo.current_version}`
+                          : "Yeni sürüm var mı bak"}
+                      </span>
+                    </span>
+                    <ChevronRight size={18} className="text-[#a39cb8]" />
+                  </button>
                 </div>
 
                 {customPlaylists.length === 0 ? (
@@ -3033,7 +3182,7 @@ export default function HeliosApp() {
               <section className="relative h-full min-h-[460px] flex flex-col">
                 <div
                   ref={mainLyricsContainerRef}
-                  className="flex-1 overflow-y-auto no-scrollbar py-16 px-4 md:px-10"
+                  className="relative flex-1 overflow-y-auto no-scrollbar py-16 px-4 md:px-10"
                 >
                   <div className="max-w-3xl mx-auto space-y-6">
                     {!currentTrack ? (
@@ -3663,7 +3812,7 @@ export default function HeliosApp() {
 
       {/* ===== SADE TAM EKRAN SAHNE MODU (F11 / Tam Ekran) ===== */}
       {isFullscreenStage && (
-        <div className="fixed inset-0 z-40 bg-[#09070f] flex flex-col justify-between px-5 md:px-14 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.75rem,env(safe-area-inset-bottom))] md:py-9 overflow-hidden select-none">
+        <div className="fixed inset-0 z-40 bg-[#09070f] flex flex-col justify-between px-5 md:px-14 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(2.75rem,calc(env(safe-area-inset-bottom)+1.5rem))] md:py-9 overflow-hidden select-none">
           {currentTrack && (
             <BlurredCoverBackdrop
               track={currentTrack}
@@ -3705,17 +3854,38 @@ export default function HeliosApp() {
                   iconSize={64}
                 />
               </div>
-              <h1 className="font-display tracking-tight text-2xl sm:text-3xl font-bold tracking-tight text-white mt-5 truncate max-w-sm">
-                {currentTrack ? currentTrack.title : "Mihon"}
-              </h1>
-              <p className="text-sm text-[#9890ad] mt-1 truncate max-w-sm">
-                {currentTrack ? currentTrack.artist : "Bir parça seçin"}
-              </p>
+              <div className="mt-5 w-[min(78vw,20rem)] sm:w-80 flex items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white truncate">
+                    {currentTrack ? currentTrack.title : "Mihon"}
+                  </h1>
+                  <p className="text-sm text-[#9890ad] mt-1 truncate">
+                    {currentTrack ? currentTrack.artist : "Bir parça seçin"}
+                  </p>
+                </div>
+                {currentTrack && (
+                  <button
+                    type="button"
+                    onClick={(e) => toggleLikeTrack(currentTrack, e)}
+                    aria-label="Beğen"
+                    className={`shrink-0 w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
+                      isTrackLiked(currentTrack.id)
+                        ? "text-[#a78bfa]"
+                        : "text-[#9890ad] hover:text-white"
+                    }`}
+                  >
+                    <Heart
+                      size={22}
+                      className={isTrackLiked(currentTrack.id) ? "fill-current" : ""}
+                    />
+                  </button>
+                )}
+              </div>
             </div>
 
             <div
               ref={fullscreenLyricsRef}
-              className="lg:col-span-7 max-h-[22vh] md:max-h-[55vh] overflow-y-auto no-scrollbar space-y-5 pr-3"
+              className="relative lg:col-span-7 max-h-[24vh] md:max-h-[55vh] overflow-y-auto no-scrollbar space-y-4 md:space-y-5 pr-3 py-[8vh] md:py-0 [mask-image:linear-gradient(to_bottom,transparent,black_22%,black_78%,transparent)] md:[mask-image:none]"
             >
               {!currentTrack ? (
                 <p className="text-base text-[#8f88a6]">Şarkı seçilmedi</p>
@@ -3729,9 +3899,11 @@ export default function HeliosApp() {
                       key={`fs_${line.time}_${i}`}
                       data-lyric-idx={i}
                       onClick={() => seekToSeconds(line.time)}
-                      className={`cursor-pointer text-xl sm:text-3xl font-bold leading-snug transition-colors duration-200 ${
+                      className={`cursor-pointer text-xl sm:text-3xl font-bold leading-snug transition-all duration-300 origin-left ${
                         isActive
-                          ? "text-white"
+                          ? "text-white scale-[1.03]"
+                          : i < activeLyricIndex
+                          ? "text-white/40 hover:text-white/70"
                           : "text-white/25 hover:text-white/60"
                       }`}
                     >
@@ -3751,7 +3923,7 @@ export default function HeliosApp() {
             </div>
           </div>
 
-          <div className="relative z-10 max-w-2xl w-full mx-auto space-y-3">
+          <div className="relative z-10 max-w-2xl w-full mx-auto space-y-4 md:space-y-3">
             <div className="flex items-center gap-3">
               <span className="text-xs text-[#9890ad] tabular-nums w-9 text-right">
                 {formatTime(displayedTime)}
@@ -3772,28 +3944,57 @@ export default function HeliosApp() {
               </span>
             </div>
 
-            <div className="flex items-center justify-center gap-6">
+            <div className="flex items-center justify-between md:justify-center md:gap-6 px-1">
+              <button
+                onClick={() => {
+                  setShuffle((s) => !s);
+                  showToast(!shuffle ? "Karıştırma açıldı" : "Karıştırma kapatıldı");
+                }}
+                aria-label="Karıştır"
+                className={`w-11 h-11 flex items-center justify-center rounded-full transition-colors ${
+                  shuffle ? "text-[#a78bfa]" : "text-[#9890ad] hover:text-white"
+                }`}
+              >
+                <Shuffle size={20} />
+              </button>
               <button
                 onClick={handlePrev}
-                className="p-2 text-[#d4cfe3] hover:text-white transition-colors"
+                aria-label="Önceki"
+                className="w-12 h-12 flex items-center justify-center text-[#d4cfe3] hover:text-white transition-colors"
               >
-                <SkipBack size={22} className="fill-current" />
+                <SkipBack size={24} className="fill-current" />
               </button>
               <button
                 onClick={togglePlayPause}
                 className="w-16 h-16 md:w-12 md:h-12 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] text-[#09070f] flex items-center justify-center transition-transform hover:scale-105"
               >
-                {isPlaying ? (
-                  <Pause size={20} className="fill-current" />
+                {isTrackLoading ? (
+                  <Loader2 size={22} className="animate-spin" />
+                ) : isPlaying ? (
+                  <Pause size={22} className="fill-current" />
                 ) : (
-                  <Play size={20} className="fill-current ml-0.5" />
+                  <Play size={22} className="fill-current ml-0.5" />
                 )}
               </button>
               <button
                 onClick={() => handleNext(true)}
-                className="p-2 text-[#d4cfe3] hover:text-white transition-colors"
+                aria-label="Sonraki"
+                className="w-12 h-12 flex items-center justify-center text-[#d4cfe3] hover:text-white transition-colors"
               >
-                <SkipForward size={22} className="fill-current" />
+                <SkipForward size={24} className="fill-current" />
+              </button>
+              <button
+                onClick={() =>
+                  setRepeatMode(
+                    repeatMode === "off" ? "all" : repeatMode === "all" ? "one" : "off"
+                  )
+                }
+                aria-label="Tekrarla"
+                className={`w-11 h-11 flex items-center justify-center rounded-full transition-colors ${
+                  repeatMode !== "off" ? "text-[#a78bfa]" : "text-[#9890ad] hover:text-white"
+                }`}
+              >
+                {repeatMode === "one" ? <Repeat1 size={20} /> : <Repeat size={20} />}
               </button>
             </div>
           </div>

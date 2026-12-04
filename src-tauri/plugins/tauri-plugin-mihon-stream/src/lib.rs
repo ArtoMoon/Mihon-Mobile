@@ -1,5 +1,6 @@
 //! Android'de `yt-dlp.exe` çalıştırılamadığı için, YouTube ses akışının doğrudan
-//! indirme adresini Kotlin tarafındaki NewPipe Extractor ile çözer.
+//! indirme adresini Kotlin tarafındaki NewPipe Extractor ile çözer. Ayrıca arka planda
+//! çalma için medya servisini (bildirim ve kilit ekranı kontrolleri) yönetir.
 //!
 //! Rust tarafı yalnızca adresi alır; indirme, önbellek ve atomik taşıma işini
 //! uygulamanın kendi `audio.rs` modülü yapar. Masaüstünde bu eklenti boş kalır.
@@ -27,33 +28,26 @@ pub struct ResolvedStream {
 
 #[cfg(target_os = "android")]
 mod mobile {
-    use super::ResolvedStream;
-    use serde::Serialize;
+    use serde_json::Value;
     use std::sync::OnceLock;
 
-    type Resolver = Box<dyn Fn(&str) -> Result<ResolvedStream, String> + Send + Sync>;
+    type Caller = Box<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
 
-    static RESOLVER: OnceLock<Resolver> = OnceLock::new();
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ResolveArgs<'a> {
-        video_id: &'a str,
-    }
+    static CALLER: OnceLock<Caller> = OnceLock::new();
 
     pub fn install<R: tauri::Runtime>(handle: tauri::plugin::PluginHandle<R>) {
-        let _ = RESOLVER.set(Box::new(move |video_id: &str| {
+        let _ = CALLER.set(Box::new(move |command: &str, payload: Value| {
             handle
-                .run_mobile_plugin::<ResolvedStream>("resolveAudio", ResolveArgs { video_id })
-                .map_err(|e| format!("Ses adresi çözülemedi: {e}"))
+                .run_mobile_plugin::<Value>(command, payload)
+                .map_err(|e| e.to_string())
         }));
     }
 
-    pub fn resolve(video_id: &str) -> Result<ResolvedStream, String> {
-        let resolver = RESOLVER
+    pub fn call(command: &str, payload: Value) -> Result<Value, String> {
+        let caller = CALLER
             .get()
             .ok_or_else(|| "Ses eklentisi henüz hazır değil".to_string())?;
-        resolver(video_id)
+        caller(command, payload)
     }
 }
 
@@ -62,12 +56,41 @@ mod mobile {
 pub fn resolve_audio_blocking(video_id: &str) -> Result<ResolvedStream, String> {
     #[cfg(target_os = "android")]
     {
-        mobile::resolve(video_id)
+        let value = mobile::call("resolveAudio", serde_json::json!({ "videoId": video_id }))
+            .map_err(|e| format!("Ses adresi çözülemedi: {e}"))?;
+        serde_json::from_value(value).map_err(|e| format!("Ses adresi okunamadı: {e}"))
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = video_id;
         Err("Bu çözümleyici yalnızca Android'de kullanılır".into())
+    }
+}
+
+/// Çalan parçayı bildirime / kilit ekranına yansıtır (Android). `state` alanları:
+/// `title`, `artist`, `artwork`, `playing`, `positionMs`, `durationMs`.
+/// Bloklar; async koddan `spawn_blocking` ile çağırın. Masaüstünde hiçbir şey yapmaz.
+pub fn update_now_playing_blocking(state: serde_json::Value) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        mobile::call("updateNowPlaying", state).map(|_| ())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = state;
+        Ok(())
+    }
+}
+
+/// Medya bildirimini kaldırır ve arka plan servisini durdurur (Android).
+pub fn stop_now_playing_blocking() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        mobile::call("stopNowPlaying", serde_json::json!({})).map(|_| ())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
     }
 }
 

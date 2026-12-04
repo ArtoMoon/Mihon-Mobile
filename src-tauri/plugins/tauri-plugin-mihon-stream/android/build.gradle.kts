@@ -30,6 +30,8 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    // Arka planda çalma: MediaSession + medya bildirimi
+    implementation("androidx.media:media:1.7.0")
     implementation(project(":tauri-android"))
 
     // YouTube ses adresi çözümleme (JitPack üzerinden; uygulamanın depolarında jitpack.io olmalı)

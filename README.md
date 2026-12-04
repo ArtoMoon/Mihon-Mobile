@@ -23,12 +23,9 @@ Masaüstü sürümü: [ArtoMoon/Mihon](https://github.com/ArtoMoon/Mihon)
 - Spotify çalma listelerini içe aktarma
 - Senkronize şarkı sözleri
 - Çalınan şarkılar önbelleğe iner; tekrar dinlerken internet harcamaz
-
-## Henüz olmayanlar
-
-- Ekran kapanınca arka planda çalmaya devam etme
-- Kilit ekranı ve bildirim oynatıcı kontrolleri
-- Uygulama içi güncelleme (şimdilik yeni APK'yı elle kur)
+- Ekran kapalıyken ve uygulama arka plandayken çalmaya devam eder
+- Kilit ekranı, bildirim ve kulaklık tuşlarıyla kontrol
+- Güncelleme kontrolü: Kitaplık → Güncellemeleri kontrol et (yeni APK'yı indirir)
 
 ## Nasıl çalışıyor
 

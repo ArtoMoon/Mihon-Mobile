@@ -199,10 +199,32 @@ async fn artist_page(
             if name.trim().is_empty() {
                 return Err("Sanatçı belirtilmedi".into());
             }
-            music::resolve_artist_id(name.trim()).await?
+            match music::resolve_artist_id(name.trim()).await {
+                Ok(id) => id,
+                // Kanalı olmayan sanatçı: adı birebir eşleşen şarkılarla sayfa oluştur
+                Err(e) => return music::artist_page_by_name(name.trim()).await.map_err(|_| e),
+            }
         }
     };
     music::fetch_artist_page(&id).await
+}
+
+/// Telefonda çalan parçayı bildirime ve kilit ekranına yansıtır; arka planda çalmayı
+/// sürdüren medya servisini başlatır. Masaüstünde hiçbir şey yapmaz.
+#[tauri::command]
+async fn media_session_update(state: serde_json::Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tauri_plugin_mihon_stream::update_now_playing_blocking(state)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn media_session_stop() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(tauri_plugin_mihon_stream::stop_now_playing_blocking)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Albüm sayfası (albüm, EP veya single) ve parçaları.
@@ -478,8 +500,24 @@ fn save_library(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 const DEFAULT_GITHUB_REPO: &str = "ArtoMoon/Mihon";
+#[cfg(not(target_os = "android"))]
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Telefon sürümü kendi deposundan ve kendi sürüm numarasıyla yayınlanır.
+#[cfg(target_os = "android")]
+const DEFAULT_GITHUB_REPO: &str = "ArtoMoon/Mihon-Mobile";
+#[cfg(target_os = "android")]
+const APP_VERSION: &str = "0.2.0";
+/// Sürümle birlikte yayınlanan kurulum dosyasının uzantısı.
+#[cfg(not(target_os = "android"))]
+const INSTALLER_EXT: &str = ".exe";
+#[cfg(target_os = "android")]
+const INSTALLER_EXT: &str = ".apk";
+#[cfg(not(target_os = "android"))]
+const FALLBACK_ASSET: &str = "Mihon_Setup.exe";
+#[cfg(target_os = "android")]
+const FALLBACK_ASSET: &str = "Mihon.apk";
 
 #[derive(Serialize)]
 struct UpdateInfo {
@@ -556,7 +594,7 @@ async fn check_for_updates(repo: Option<String>) -> Result<UpdateInfo, String> {
                     .filter_map(|asset| {
                         let name = asset.get("name")?.as_str()?.to_lowercase();
                         let url = asset.get("browser_download_url")?.as_str()?.to_string();
-                        name.ends_with(".exe").then_some((name, url))
+                        name.ends_with(INSTALLER_EXT).then_some((name, url))
                     })
                     .collect();
                 let download_url = exe_assets
@@ -565,7 +603,7 @@ async fn check_for_updates(repo: Option<String>) -> Result<UpdateInfo, String> {
                     .or_else(|| exe_assets.first())
                     .map(|(_, u)| u.clone())
                     .unwrap_or_else(|| {
-                        format!("https://github.com/{target_repo}/releases/latest/download/Mihon_Setup.exe")
+                        format!("https://github.com/{target_repo}/releases/latest/download/{FALLBACK_ASSET}")
                     });
 
                 let has_update = is_newer_version(APP_VERSION, &tag);
@@ -631,7 +669,7 @@ async fn check_for_updates(repo: Option<String>) -> Result<UpdateInfo, String> {
         latest_version: APP_VERSION.to_string(),
         has_update: false,
         download_url: format!(
-            "https://github.com/{target_repo}/releases/latest/download/Mihon_Setup.exe"
+            "https://github.com/{target_repo}/releases/latest/download/{FALLBACK_ASSET}"
         ),
         release_url: format!("https://github.com/{target_repo}"),
         notes: String::new(),
@@ -885,6 +923,22 @@ struct UpdateProgress {
 /// dosyaları güncelleyebilsin. Yalnızca bu uygulamanın kendi GitHub release'lerinden indirir.
 #[tauri::command]
 async fn download_and_install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    // Telefonda: yeni APK tarayıcıda iner, kullanıcı dokunup kurar (eski sürümün üzerine).
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let url = download_url.trim().to_string();
+        let allowed_prefix = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/");
+        if !url.starts_with(&allowed_prefix) || !url.to_lowercase().ends_with(".apk") {
+            return Err("Güncelleme yalnızca Mihon Mobil'in GitHub sürümlerinden indirilebilir".into());
+        }
+        return app
+            .opener()
+            .open_url(&url, None::<&str>)
+            .map_err(|e| format!("İndirme açılamadı: {e}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri::Emitter;
     static IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -968,6 +1022,7 @@ async fn download_and_install_update(app: AppHandle, download_url: String) -> Re
         handle.exit(0);
     });
     Ok(())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1554,6 +1609,8 @@ pub fn run() {
             check_for_updates,
             install_update,
             download_and_install_update,
+            media_session_update,
+            media_session_stop,
             fetch_lyrics
         ])
         .run(tauri::generate_context!())

@@ -1460,3 +1460,51 @@ mod live_album_check {
         assert_eq!(album_kind_and_year("Albüm • 2026"), ("Albüm".into(), "2026".into()));
     }
 }
+
+
+/// YouTube Music'te sanatçı kanalı olmayan (kendi yüklediği şarkılar gibi) sanatçılar için
+/// yedek sayfa: şarkı aramasında sanatçı adı birebir eşleşen parçalar. Benzerliğe güvenmez.
+pub async fn artist_page_by_name(name: &str) -> Result<ArtistPage, String> {
+    let wanted = fold_name(primary_artist_name(name));
+    if wanted.is_empty() {
+        return Err("Sanatçı adı boş".into());
+    }
+    let mut tracks: Vec<Track> = Vec::new();
+    for query in [name.to_string(), format!("{name} şarkıları")] {
+        for t in search(&query).await.unwrap_or_default() {
+            let matches = split_artists(&t.artist).any(|a| fold_name(&a) == wanted);
+            if matches && !tracks.iter().any(|x| x.id == t.id) {
+                tracks.push(t);
+            }
+        }
+        if tracks.len() >= 5 {
+            break;
+        }
+    }
+    if tracks.is_empty() {
+        return Err(format!("“{name}” adlı sanatçının şarkısı bulunamadı"));
+    }
+    Ok(ArtistPage {
+        id: String::new(),
+        name: primary_artist_name(name).to_string(),
+        thumbnail: tracks[0].thumbnail.clone(),
+        tracks,
+        albums: Vec::new(),
+        similar: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod name_fallback_tests {
+    use super::*;
+    /// Ağ gerektirir: `cargo test --lib artist_without_channel -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn artist_without_channel() {
+        let page = artist_page_by_name("morsteo").await.unwrap();
+        for t in &page.tracks {
+            println!("{} — {}", t.title, t.artist);
+        }
+        assert!(!page.tracks.is_empty());
+    }
+}
