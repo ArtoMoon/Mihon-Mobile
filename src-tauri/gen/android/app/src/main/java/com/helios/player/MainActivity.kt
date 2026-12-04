@@ -23,6 +23,22 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     window.decorView.setBackgroundColor(BG)
 
+    // Android WebView, CSS env(safe-area-inset-*) değerlerini güvenilir vermiyor:
+    // sistem çubuklarını (ve açıkken klavyeyi) yerel tarafta boşluk olarak bırak.
+    // WebView eklendiğinde henüz bir üst görünümü olmayabiliyor; bu yüzden her zaman var
+    // olan içerik alanına (android.R.id.content) uygula.
+    val content = findViewById<View>(android.R.id.content)
+    content.setBackgroundColor(BG)
+    ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
+      val bars = insets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+      )
+      val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+      v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+      WindowInsetsCompat.CONSUMED
+    }
+    ViewCompat.requestApplyInsets(content)
+
     // Geri tuşu: önce uygulama içinde bir önceki sayfaya dön (tam ekran oynatıcı, sanatçı,
     // albüm...). Gidecek yer kalmadıysa uygulamayı kapatma, arka plana al ki müzik sürsün.
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -43,18 +59,7 @@ class MainActivity : TauriActivity() {
     this.webView = webView
     webView.setBackgroundColor(BG)
 
-    // Android WebView, CSS env(safe-area-inset-*) değerlerini güvenilir vermiyor:
-    // sistem çubuklarını (ve açıkken klavyeyi) yerel tarafta boşluk olarak bırak.
-    val host = (webView.parent as? View) ?: webView
-    ViewCompat.setOnApplyWindowInsetsListener(host) { v, insets ->
-      val bars = insets.getInsets(
-        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-      )
-      val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-      v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
-      WindowInsetsCompat.CONSUMED
-    }
-    ViewCompat.requestApplyInsets(host)
+    findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
 
     // Ekran kapalıyken / uygulama arka plandayken sayfa (ve ses) yavaşlatılmasın
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
