@@ -1,0 +1,23 @@
+{
+  "name": "helios-next",
+  "private": true,
+  "version": "2.2.1",
+  "scripts": {
+    "dev": "next dev -p 4789",
+    "build": "next build",
+    "start": "next start -p 4789",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "next": "^15.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17"
+  }
+}
