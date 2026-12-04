@@ -435,6 +435,7 @@ function TrackSkeletonList({ count = 8 }) {
 export default function HeliosApp() {
   // Gezinme & Görünüm
   const [activeView, setActiveView] = useState("home"); // "home" | "artist" | "recommendations" | "liked" | "recent" | "playlists" | "playlist-detail"
+  const [isFullscreenStage, setIsFullscreenStage] = useState(false);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
   const [selectedArtistName, setSelectedArtistName] = useState("");
   const [artistTracks, setArtistTracks] = useState([]);
@@ -1915,7 +1916,6 @@ export default function HeliosApp() {
   const [discoveryIdx, setDiscoveryIdx] = useState(0);
   const [artistPageIdx, setArtistPageIdx] = useState(0);
   const [isUpNextCardOpen, setIsUpNextCardOpen] = useState(true);
-  const [isFullscreenStage, setIsFullscreenStage] = useState(false);
   // Telefon düzeni: masaüstü penceresi en az 960px olduğu için yalnızca mobilde devreye girer
   const [isMobileLayout, setIsMobileLayout] = useState(false);
   useEffect(() => {
