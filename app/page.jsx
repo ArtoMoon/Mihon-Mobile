@@ -2015,6 +2015,12 @@ export default function HeliosApp() {
   const [activeGenreId, setActiveGenreId] = useState("all");
   const [playlistFilter, setPlaylistFilter] = useState("");
   const [hasSearched, setHasSearched] = useState(false);
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
+  // "Tüm verileri sıfırla" iki dokunuş ister: listeler yanlışlıkla silinmesin
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  useEffect(() => {
+    if (!isResetModalOpen) setConfirmResetAll(false);
+  }, [isResetModalOpen]);
 
   // Geri gezinme: açılan sayfaları (sanatçı, albüm, liste...) sırayla hatırlar.
   // Ekrandaki geri tuşu ve Android'in geri tuşu (MainActivity → window.__mihonBack) bunu kullanır.
@@ -2035,6 +2041,10 @@ export default function HeliosApp() {
   }, [activeView]);
 
   const goBack = useCallback(() => {
+    if (isResetModalOpen) {
+      setIsResetModalOpen(false);
+      return true;
+    }
     if (isFullscreenStage) {
       setIsFullscreenStage(false);
       return true;
@@ -2060,7 +2070,7 @@ export default function HeliosApp() {
       return true;
     }
     return false;
-  }, [isFullscreenStage, activeView, hasSearched]);
+  }, [isResetModalOpen, isFullscreenStage, activeView, hasSearched]);
 
   const goBackRef = useRef(goBack);
   goBackRef.current = goBack;
@@ -2071,7 +2081,6 @@ export default function HeliosApp() {
     };
   }, []);
   const canGoBack = viewStackSize > 0 || activeView !== "home" || hasSearched;
-  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
 
   const handleResetAllData = useCallback(async () => {
     try {
@@ -3122,6 +3131,27 @@ export default function HeliosApp() {
                     </span>
                     <ChevronRight size={18} className="text-[#a39cb8]" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      refreshCacheInfo();
+                      setIsResetModalOpen(true);
+                    }}
+                    className="flex items-center gap-3.5 min-h-[68px] text-left"
+                  >
+                    <span className="w-14 h-14 rounded-xl bg-white/[0.05] flex items-center justify-center shrink-0">
+                      <Trash2 size={22} className="text-rose-300" />
+                    </span>
+                    <span className="flex-1 min-w-0 flex flex-col">
+                      <span className="text-[15px] font-semibold text-[#f6f4fb]">Önbelleği temizle</span>
+                      <span className="text-[13px] text-[#a39cb8]">
+                        {cacheStats.files > 0
+                          ? `${cacheStats.files} şarkı • ${formatBytes(cacheStats.bytes)}`
+                          : "Önbellek boş"}
+                      </span>
+                    </span>
+                    <ChevronRight size={18} className="text-[#a39cb8]" />
+                  </button>
                 </div>
 
                 {customPlaylists.length === 0 ? (
@@ -4148,23 +4178,31 @@ export default function HeliosApp() {
                     showToast(String(e), true);
                   }
                 }}
-                className="w-full py-2.5 px-4 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-white transition-colors"
+                className="w-full py-3.5 md:py-2.5 px-4 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-sm md:text-xs font-semibold text-white transition-colors"
               >
                 Sadece Ses Önbelleğini Temizle ({formatBytes(cacheStats.bytes)})
               </button>
 
               <button
                 type="button"
-                onClick={handleResetAllData}
-                className="w-full py-2.5 px-4 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-xs font-bold text-white transition-colors"
+                onClick={() => {
+                  if (!confirmResetAll) {
+                    setConfirmResetAll(true);
+                    return;
+                  }
+                  handleResetAllData();
+                }}
+                className="w-full py-3.5 md:py-2.5 px-4 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-sm md:text-xs font-bold text-white transition-colors"
               >
-                Tüm Verileri Sıfırla (Listeler, Geçmiş & Önbellek)
+                {confirmResetAll
+                  ? "Emin misin? Silmek için tekrar dokun"
+                  : "Tüm Verileri Sıfırla (Listeler, Geçmiş & Önbellek)"}
               </button>
 
               <button
                 type="button"
                 onClick={() => setIsResetModalOpen(false)}
-                className="w-full py-2 rounded-xl text-xs font-medium text-[#9890ad] hover:text-white"
+                className="w-full py-3 md:py-2 rounded-xl text-sm md:text-xs font-medium text-[#9890ad] hover:text-white"
               >
                 Vazgeç
               </button>
