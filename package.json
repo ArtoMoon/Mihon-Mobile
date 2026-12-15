@@ -1,7 +1,7 @@
 {
   "name": "helios-next",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "scripts": {
     "dev": "next dev -p 4789",
     "build": "next build",

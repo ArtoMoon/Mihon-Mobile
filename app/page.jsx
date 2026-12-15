@@ -537,7 +537,7 @@ export default function HeliosApp() {
   const audioRef = useRef(null);
   const audioCtxRef = useRef(null);
   const gainNodeRef = useRef(null);
-  const volumeRef = useRef(0.75);
+  const volumeRef = useRef(1);
   const mutedRef = useRef(false);
   const loadTokenRef = useRef(0);
   const consecutiveFailRef = useRef(0);
@@ -555,7 +555,7 @@ export default function HeliosApp() {
   const [duration, setDuration] = useState(0);
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekPreview, setSeekPreview] = useState(0);
-  const [volume, setVolume] = useState(0.75);
+  const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState("off"); // "off" | "all" | "one"
@@ -683,7 +683,7 @@ export default function HeliosApp() {
       localRecent = JSON.parse(localStorage.getItem("recent") || "[]");
       localPlaylists = JSON.parse(localStorage.getItem("custom_playlists") || "[]");
       localPlayback = JSON.parse(localStorage.getItem("mihon_playback_state") || "null");
-      const savedVol = JSON.parse(localStorage.getItem("volume") || "0.75");
+      const savedVol = JSON.parse(localStorage.getItem("volume") || "1");
       const savedRate = JSON.parse(localStorage.getItem("playback_rate") || "1");
       if (!Array.isArray(localLiked)) localLiked = [];
       if (!Array.isArray(localRecent)) localRecent = [];
@@ -1112,9 +1112,10 @@ export default function HeliosApp() {
     const audio = audioRef.current;
     if (!audio) return;
     const rawVol = mutedRef.current ? 0 : Math.max(0, Math.min(1, volumeRef.current));
-    // İnsan kulağına uygun gerçek logaritmik/kübik ses eğrisi (x^2.7) + ReplayGain (-8.4 dB / 0.38x) tavan dengelemesi
-    // Böylece %10 seviyesinde gerçekten fısıltı düzeyinde çalar ve %100'de kulak patlatmaz.
-    const curvedVol = rawVol === 0 ? 0 : Math.min(1, Math.pow(rawVol, 2.7) * 0.38);
+    // Telefonda asıl ses seviyesini telefonun ses tuşları belirler. Masaüstündeki gibi %38'lik tavan
+    // olsaydı en yüksek ayarda bile ses kısık kalırdı; burada %100 = telefonun tam sesi.
+    // Kare eğri: düşük seviyelerde ince ayar, kulağa doğal gelen artış.
+    const curvedVol = rawVol === 0 ? 0 : Math.min(1, rawVol * rawVol);
     audio.muted = mutedRef.current;
     audio.volume = curvedVol;
   }, []);
@@ -2417,7 +2418,7 @@ export default function HeliosApp() {
                       ? "..."
                       : updateInfo?.has_update
                       ? `v${updateInfo.latest_version}`
-                      : `v${updateInfo?.current_version || "0.3.0"}`}
+                      : `v${updateInfo?.current_version || "0.3.1"}`}
                   </button>
                   <button
                     type="button"
@@ -3731,8 +3732,8 @@ export default function HeliosApp() {
               activeView !== "genres" &&
               !(activeView === "home" && !hasSearched && visibleTrackList.length === 0) && (
               <section className="space-y-3">
-                <div className="flex items-baseline justify-between gap-4">
-                  <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                  <div className="flex items-center gap-3 min-w-0">
                     <h2 className="text-base font-semibold tracking-tight text-white">
                       {activeView === "artist"
                         ? `${selectedArtistName} — Popüler`
@@ -3788,14 +3789,14 @@ export default function HeliosApp() {
                           setHasSearched(false);
                           lastSearchQueryRef.current = "";
                         }}
-                        className="text-xs text-th-muted hover:text-white"
+                        className="hidden md:inline text-xs text-th-muted hover:text-white"
                       >
                         ← Listelerime Dön
                       </button>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 shrink-0">
                     <span className="text-xs text-th-muted2">
                       {visibleTrackList.length} parça
                     </span>
@@ -4534,6 +4535,46 @@ export default function HeliosApp() {
               >
                 {repeatMode === "one" ? <Repeat1 size={20} /> : <Repeat size={20} />}
               </button>
+            </div>
+
+            {/* Ses: alt çubuk telefonda gizli olduğu için ses ayarı burada */}
+            <div className="flex items-center gap-3 px-1">
+              <button
+                type="button"
+                onClick={() => setIsMuted((m) => !m)}
+                aria-label={isMuted ? "Sesi aç" : "Sesi kapat"}
+                className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full text-th-muted hover:text-white transition-colors"
+              >
+                {isMuted || volume === 0 ? (
+                  <VolumeX size={18} />
+                ) : volume < 0.5 ? (
+                  <Volume1 size={18} />
+                ) : (
+                  <Volume2 size={18} />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                aria-label="Ses seviyesi"
+                value={isMuted ? 0 : volume}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  volumeRef.current = v;
+                  mutedRef.current = false;
+                  applyAudioSettings();
+                  setVolume(v);
+                  setIsMuted(false);
+                  localStorage.setItem("volume", JSON.stringify(v));
+                }}
+                style={{ "--progress": `${(isMuted ? 0 : volume) * 100}%` }}
+                className="helios-slider flex-1"
+              />
+              <span className="w-9 text-xs text-th-muted tabular-nums text-right">
+                {Math.round((isMuted ? 0 : volume) * 100)}%
+              </span>
             </div>
           </div>
         </div>
