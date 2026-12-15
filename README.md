@@ -22,6 +22,10 @@ Masaüstü sürümü: [ArtoMoon/Mihon](https://github.com/ArtoMoon/Mihon)
 - AI Keşif: çalan şarkıya benzer öneriler
 - Spotify çalma listelerini içe aktarma
 - Senkronize şarkı sözleri
+- Temalar: 9 hazır renk teması ve özel renk (Kitaplık → Temalar)
+- Dünya Müzik Türleri: 15 bölgeden 251 tür, denediğin türler işaretlenir
+- Audius: aramada YouTube | Audius seçimi; YouTube'dan inmeyen şarkı Audius'ta varsa oradan çalar
+- Önden indirme: sıradaki 0-9 şarkı arka planda iner, geçişte bekleme olmaz
 - Çalınan şarkılar önbelleğe iner; tekrar dinlerken internet harcamaz
 - Ekran kapalıyken ve uygulama arka plandayken çalmaya devam eder
 - Kilit ekranı, bildirim ve kulaklık tuşlarıyla kontrol
@@ -32,7 +36,7 @@ Masaüstü sürümü: [ArtoMoon/Mihon](https://github.com/ArtoMoon/Mihon)
 | Parça | Ne yapar |
 |---|---|
 | `app/` | Next.js + React arayüz. Telefon genişliğinde alt sekmeler ve mini oynatıcı gösterir. |
-| `src-tauri/src/` | Rust arka uç (Tauri 2): YouTube Music araması, öneriler, önbellek. |
+| `src-tauri/src/` | Rust arka uç (Tauri 2): YouTube Music ve Audius araması, öneriler, önbellek. |
 | `src-tauri/plugins/tauri-plugin-mihon-stream/` | Android eklentisi: [NewPipe Extractor](https://github.com/TeamNewPipe/NewPipeExtractor) ile şarkının ses adresini bulur. Masaüstündeki yt-dlp'nin yerini tutar. |
 
 Rust, ses adresini Kotlin eklentisinden alır, dosyayı 10 MB'lık parçalarla indirir ve

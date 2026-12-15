@@ -1,4 +1,5 @@
 mod audio;
+mod audius;
 mod discord;
 mod music;
 mod spotify;
@@ -60,12 +61,82 @@ async fn resolve_track_id(id: String) -> Result<String, String> {
     Ok(vid)
 }
 
+
+/// YouTube'dan inemeyip Audius kopyasıyla çalınan şarkılar: YouTube kimliği → Audius kimliği.
+/// Aynı şarkı tekrar çalınınca YouTube'u boşuna yeniden denemeyiz.
+fn audius_fallback_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Audius'ta şarkı arar (bağımsız sanatçılar, tam uzunlukta).
+#[tauri::command]
+async fn search_audius(query: String) -> Result<Vec<music::Track>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    audius::search(q, 12).await
+}
+
+/// Parçayı indirir; YouTube başarısız olursa ve şarkı bilgisi verildiyse Audius'taki kopyasını dener.
+async fn ensure_with_fallback(
+    dir: &std::path::Path,
+    id: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+    duration_sec: Option<u32>,
+) -> Result<std::path::PathBuf, String> {
+    let known = audius_fallback_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned();
+    if let Some(au) = known {
+        if let Ok(p) = audio::ensure_audio(dir, &au).await {
+            return Ok(p);
+        }
+    }
+    let yt_err = match audio::ensure_audio(dir, id).await {
+        Ok(p) => return Ok(p),
+        Err(e) => e,
+    };
+    let Some(title) = title.filter(|t| !t.trim().is_empty()) else {
+        return Err(yt_err);
+    };
+    if audius::is_audius_id(id) {
+        return Err(yt_err);
+    }
+    let Some(found) = audius::find_match(title, artist.unwrap_or(""), duration_sec.unwrap_or(0)).await else {
+        return Err(yt_err);
+    };
+    let path = audio::ensure_audio(dir, &found.id).await.map_err(|_| yt_err)?;
+    audius_fallback_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id.to_string(), found.id);
+    Ok(path)
+}
+
 /// Parçayı önbelleğe alır ve yerel dosya yolunu döndürür (frontend convertFileSrc ile çalar).
 #[tauri::command]
-async fn prepare_track(app: AppHandle, id: String) -> Result<String, String> {
+async fn prepare_track(
+    app: AppHandle,
+    id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    duration_sec: Option<u32>,
+) -> Result<String, String> {
     let dir = audio_cache_dir(&app)?;
     let resolved_id = resolve_track_id(id).await?;
-    let path = audio::ensure_audio(&dir, &resolved_id).await?;
+    let path = ensure_with_fallback(
+        &dir,
+        &resolved_id,
+        title.as_deref(),
+        artist.as_deref(),
+        duration_sec,
+    )
+    .await?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -94,11 +165,9 @@ fn cache_info(app: AppHandle) -> Result<CacheInfo, String> {
 }
 
 #[tauri::command]
-fn clear_cache(app: AppHandle) -> Result<(), String> {
+fn clear_cache(app: AppHandle, keep_id: Option<String>) -> Result<(), String> {
     let dir = audio_cache_dir(&app)?;
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("Önbellek silinemedi: {e}"))?;
-    }
+    audio::clear_cache_except(&dir, keep_id.as_deref());
     Ok(())
 }
 
@@ -508,7 +577,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(target_os = "android")]
 const DEFAULT_GITHUB_REPO: &str = "ArtoMoon/Mihon-Mobile";
 #[cfg(target_os = "android")]
-const APP_VERSION: &str = "0.2.0";
+const APP_VERSION: &str = "0.3.0";
 /// Sürümle birlikte yayınlanan kurulum dosyasının uzantısı.
 #[cfg(not(target_os = "android"))]
 const INSTALLER_EXT: &str = ".exe";
@@ -1589,6 +1658,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             search,
+            search_audius,
             prepare_track,
             redownload_track,
             cache_info,

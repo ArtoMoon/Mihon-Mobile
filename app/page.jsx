@@ -50,8 +50,27 @@ import {
   MoreHorizontal,
   AudioLines,
   Download,
+  Palette,
+  Globe,
   ChevronDown,
+  Dices,
+  PanelLeft,
+  PanelTop,
 } from "lucide-react";
+import { GENRE_REGIONS, ALL_GENRES } from "./genres";
+import {
+  THEMES,
+  CUSTOM_THEME_ID,
+  DEFAULT_THEME_ID,
+  applyTheme,
+  buildCustomTheme,
+  loadSavedTheme,
+  resolveTheme,
+  saveTheme,
+} from "./themes";
+
+import GenresView from "./components/GenresView";
+import ThemesView from "./components/ThemesView";
 
 // ============================================================================
 // Ana Sayfa Koleksiyon & AI Discovery Kartları
@@ -240,6 +259,17 @@ function formatTime(sec) {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+// prepare_track argümanları: YouTube'dan inmezse arka uç aynı şarkıyı Audius'ta arayabilsin diye
+// şarkı adı/sanatçı/süre de gönderilir.
+function prepareArgs(track) {
+  return {
+    id: track.id,
+    title: track.title || null,
+    artist: track.artist || null,
+    durationSec: Number(track.duration_sec) > 0 ? Math.round(Number(track.duration_sec)) : null,
+  };
 }
 
 function formatBytes(bytes) {
@@ -434,7 +464,47 @@ function TrackSkeletonList({ count = 8 }) {
 // ============================================================================
 export default function HeliosApp() {
   // Gezinme & Görünüm
-  const [activeView, setActiveView] = useState("home"); // "home" | "artist" | "recommendations" | "liked" | "recent" | "playlists" | "playlist-detail"
+  const [searchSource, setSearchSource] = useState("youtube"); // "youtube" | "audius"
+  const [activeView, setActiveView] = useState("home"); // "home" | "artist" | "recommendations" | "liked" | "recent" | "playlists" | "playlist-detail" | "themes"
+
+  // ---- Renk teması ----
+  const [themeId, setThemeId] = useState(DEFAULT_THEME_ID);
+  const [customAccent, setCustomAccent] = useState("#a78bfa");
+  useEffect(() => {
+    const saved = loadSavedTheme();
+    if (!saved) return;
+    const theme = resolveTheme(saved);
+    setThemeId(theme.id);
+    if (saved.accent) setCustomAccent(saved.accent);
+    applyTheme(theme);
+  }, []);
+  const selectTheme = useCallback((id, accent) => {
+    const theme = id === CUSTOM_THEME_ID ? buildCustomTheme(accent) : resolveTheme({ id });
+    setThemeId(theme.id);
+    if (id === CUSTOM_THEME_ID) setCustomAccent(accent);
+    applyTheme(theme);
+    saveTheme(theme, id === CUSTOM_THEME_ID ? accent : null);
+  }, []);
+
+  // ---- Düzen: sol menü ("sidebar") veya üst çubuk ("navbar") ----
+  // Üst çubuk (navbar) düzeni yalnızca masaüstünde var; telefonda alt sekmeler, tablette kenar çubuğu.
+  const layoutMode = "sidebar";
+  const [navMenu, setNavMenu] = useState(null);
+  const selectLayout = useCallback(() => {}, []);
+
+  // ---- Dünya müzik türleri ----
+  const [triedGenres, setTriedGenres] = useState(() => new Set());
+  const [genreRegion, setGenreRegion] = useState("all");
+  const [genreFilter, setGenreFilter] = useState("");
+  const [genreNow, setGenreNow] = useState(null); // { genre, tracks, loading, error }
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("mihon_tried_genres") || "[]");
+      if (Array.isArray(saved)) setTriedGenres(new Set(saved));
+    } catch {
+      /* yok say */
+    }
+  }, []);
   const [isFullscreenStage, setIsFullscreenStage] = useState(false);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
   const [selectedArtistName, setSelectedArtistName] = useState("");
@@ -490,6 +560,68 @@ export default function HeliosApp() {
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState("off"); // "off" | "all" | "one"
   const [playbackRate, setPlaybackRate] = useState(1);
+  // Sıradaki şarkının önceden indirilebilmesi için güncel mod değerleri ve karıştırmada
+  // önceden seçilmiş bir sonraki indeks (aksi halde rastgele şarkı ancak geçişte seçilip
+  // o an indirilmeye başlanıyordu ve beklemek gerekiyordu).
+  const shuffleRef = useRef(false);
+  const repeatModeRef = useRef("off");
+  shuffleRef.current = shuffle;
+  repeatModeRef.current = repeatMode;
+  const plannedNextRef = useRef(null); // { from, list: [kuyruk indeksleri] }
+  // Arka planda önceden indirilecek sonraki şarkı sayısı (0–9, kullanıcı ayarı)
+  const [prefetchCount, setPrefetchCount] = useState(() => {
+    try {
+      const v = Number(JSON.parse(localStorage.getItem("prefetch_count") ?? "2"));
+      return Number.isFinite(v) ? Math.max(0, Math.min(9, Math.round(v))) : 2;
+    } catch {
+      return 2;
+    }
+  });
+  const prefetchCountRef = useRef(prefetchCount);
+  prefetchCountRef.current = prefetchCount;
+  const changePrefetchCount = useCallback((delta) => {
+    setPrefetchCount((prev) => {
+      const next = Math.min(9, Math.max(0, prev + delta)); // 0..9
+      try {
+        localStorage.setItem("prefetch_count", JSON.stringify(next));
+      } catch {
+        /* yok say */
+      }
+      return next;
+    });
+  }, []);
+
+  /** Çalan parçadan sonra sırayla çalınacak kuyruk indekslerini planlar (karıştırma dahil). */
+  const planUpcoming = useCallback((list, index, count) => {
+    const n = list.length;
+    if (n <= 1 || count <= 0) return [];
+    if (shuffleRef.current) {
+      // Önceki planın kalanını koru ki önceden indirilenler gerçekten sıradaki olsun
+      const prev = plannedNextRef.current;
+      const carried =
+        prev && prev.len === n ? prev.list.filter((i) => i !== index && i < n) : [];
+      const out = [];
+      for (const i of carried) if (!out.includes(i) && out.length < count) out.push(i);
+      const want = Math.min(count, n - 1);
+      let guard = 0;
+      while (out.length < want && guard++ < 500) {
+        const r = Math.floor(Math.random() * n);
+        if (r !== index && !out.includes(r)) out.push(r);
+      }
+      return out;
+    }
+    const out = [];
+    for (let k = 1; k <= count; k++) {
+      let i = index + k;
+      if (i >= n) {
+        if (repeatModeRef.current !== "all") break;
+        i %= n;
+      }
+      if (i === index || out.includes(i)) break;
+      out.push(i);
+    }
+    return out;
+  }, []);
 
   // Modallar & Menü Durumu
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -535,6 +667,9 @@ export default function HeliosApp() {
 
   const libraryLoadedRef = useRef(false);
   const lastSavedPosRef = useRef(0);
+  const lastDiskSaveRef = useRef(0);
+  const searchTokenRef = useRef(0);
+  const lastSearchQueryRef = useRef("");
   const resumePendingRef = useRef(null);
 
   // localStorage + Kalıcı Disk Kütüphanesi (library.json) yükleme & kurtarma + Son Şarkıdan Devam Etme
@@ -618,7 +753,7 @@ export default function HeliosApp() {
           };
 
           // Arka planda ses dosyasını hazırla ve <audio> etiketine bağla ki Play'e basınca kaldığı saniyeden anında devam etsin
-          tauriInvoke("prepare_track", { id: fallbackTrack.id })
+          tauriInvoke("prepare_track", prepareArgs(fallbackTrack))
             .then((localPath) => {
               const audio = audioRef.current;
               if (
@@ -641,8 +776,10 @@ export default function HeliosApp() {
   }, []);
 
   // Kütüphane ve son şarkı durumu değiştiğinde diske (`library.json`) ve localStorage'a kalıcı olarak kaydet
+  // toDisk=false: yalnızca localStorage (ucuz). Diske (`library.json`, tüm kütüphane) yazmak
+  // pahalı olduğu için çalarken en fazla 30 sn'de bir, duraklatınca ve şarkı değişince yazılır.
   const persistPlaybackState = useCallback(
-    (overrideTime) => {
+    (overrideTime, toDisk = true) => {
       if (!libraryLoadedRef.current || !currentTrack) return;
       const pos =
         typeof overrideTime === "number"
@@ -663,6 +800,8 @@ export default function HeliosApp() {
       } catch {
         /* ignore */
       }
+      if (!toDisk) return;
+      lastDiskSaveRef.current = Date.now();
       tauriInvoke("save_library", {
         data: {
           custom_playlists: customPlaylists,
@@ -721,14 +860,16 @@ export default function HeliosApp() {
   }, []);
 
   // Arama Fonksiyonu (Skeleton + Önbellek + İlk 2 Şarkıyı Otomatik Prefetch)
+  // source: "youtube" (varsayılan) ya da "audius" (bağımsız sanatçılar, tam uzunlukta)
   const performSearch = useCallback(
-    async (query, title, sub) => {
+    async (query, title, sub, source = "youtube") => {
       const clean = query.trim();
       if (!clean) return;
       if (title) setSectionTitle(title);
       if (sub) setSectionSub(sub);
+      const searchToken = ++searchTokenRef.current;
 
-      const cacheKey = clean.toLowerCase();
+      const cacheKey = `${source === "audius" ? "audius:" : ""}${clean.toLowerCase()}`;
       if (searchMemoryCache.has(cacheKey)) {
         const cached = searchMemoryCache.get(cacheKey);
         setTracks(cached);
@@ -738,15 +879,19 @@ export default function HeliosApp() {
 
       setIsLoadingTracks(true);
       try {
-        const results = await tauriInvoke("search", { query: clean });
+        const results = await tauriInvoke(source === "audius" ? "search_audius" : "search", {
+          query: clean,
+        });
         const list = Array.isArray(results) ? results : [];
         searchMemoryCache.set(cacheKey, list);
+        if (searchToken !== searchTokenRef.current) return; // daha yeni bir arama başladı
         setTracks(list);
       } catch (err) {
+        if (searchToken !== searchTokenRef.current) return;
         showToast(`Arama hatası: ${err?.message || err}`, true);
         setTracks([]);
       } finally {
-        setIsLoadingTracks(false);
+        if (searchToken === searchTokenRef.current) setIsLoadingTracks(false);
       }
     },
     [showToast]
@@ -1032,7 +1177,7 @@ export default function HeliosApp() {
         if (fresh.length === 0) return prev;
         appendedList = [...prev, ...fresh];
         if (fresh[0]?.id) {
-          tauriInvoke("prepare_track", { id: fresh[0].id }).catch(() => {});
+          tauriInvoke("prepare_track", prepareArgs(fresh[0])).catch(() => {});
         }
         return appendedList;
       });
@@ -1090,7 +1235,7 @@ export default function HeliosApp() {
       }
 
       try {
-        const localPath = await tauriInvoke("prepare_track", { id: track.id });
+        const localPath = await tauriInvoke("prepare_track", prepareArgs(track));
         if (token !== loadTokenRef.current) return;
 
         audio.src = toAssetUrl(localPath);
@@ -1101,11 +1246,18 @@ export default function HeliosApp() {
         setIsPlaying(true);
         refreshCacheInfo();
 
-        // Yalnızca sıradaki 1 parçayı arka planda hazırla (gereksiz önbellek şişmesini önler)
-        const nextIdx1 = index + 1;
-        if (targetQueue[nextIdx1]?.id) {
-          tauriInvoke("prepare_track", { id: targetQueue[nextIdx1].id }).catch(() => {});
-        }
+        // Sıradaki N parçayı (ayar) arka planda SIRAYLA indir: şarkı biter bitmez sonraki
+        // beklemeden çalar. Sırayla indirmek bağlantıyı ve çalan şarkıyı yormaz.
+        const upcoming = planUpcoming(targetQueue, index, prefetchCountRef.current);
+        plannedNextRef.current = { from: index, len: targetQueue.length, list: upcoming };
+        (async () => {
+          for (const i of upcoming) {
+            if (token !== loadTokenRef.current) return; // başka şarkıya geçildi
+            const next = targetQueue[i];
+            if (!next?.id || next.id === track.id) continue;
+            await tauriInvoke("prepare_track", prepareArgs(next)).catch(() => {});
+          }
+        })();
       } catch (err) {
         if (token !== loadTokenRef.current) return;
         consecutiveFailRef.current += 1;
@@ -1124,7 +1276,7 @@ export default function HeliosApp() {
         }
       }
     },
-    [playbackRate, refreshCacheInfo, showToast, applyAudioSettings, extendQueueWithSimilar]
+    [playbackRate, refreshCacheInfo, showToast, applyAudioSettings, extendQueueWithSimilar, planUpcoming]
   );
 
   // Aynı Türde Şarkı Önerme Algoritmasını Çalıştır (Akustik Radyo + Süre/Tempo + MMR Çeşitlilik)
@@ -1183,7 +1335,7 @@ export default function HeliosApp() {
             setQueue(newQueue);
             setQueueIndex(0);
             if (recList[0]?.id) {
-              tauriInvoke("prepare_track", { id: recList[0].id }).catch(() => {});
+              tauriInvoke("prepare_track", prepareArgs(recList[0])).catch(() => {});
             }
           } else {
             // Farklı bir şarkı için öneriye basıldıysa hemen ilk öneriden sonsuz radyoyu başlat!
@@ -1233,6 +1385,13 @@ export default function HeliosApp() {
     async (userInitiated = true) => {
       if (!queue.length) return;
       if (shuffle && queue.length > 1) {
+        // Önceden planlanıp arka planda indirilmiş rastgele şarkıyı kullan (beklemeden çalar)
+        const plan = plannedNextRef.current;
+        const planned = plan?.from === queueIndex && plan.len === queue.length ? plan.list[0] : undefined;
+        if (planned != null && planned !== queueIndex && planned < queue.length) {
+          playTrackAtIndex(queue, planned);
+          return;
+        }
         let rand;
         do {
           rand = Math.floor(Math.random() * queue.length);
@@ -1304,7 +1463,9 @@ export default function HeliosApp() {
 
   const handlePrev = useCallback(() => {
     const audio = audioRef.current;
-    if (audio && audio.currentTime > 3 && queue.length <= 1) {
+    // Şarkının 3. saniyesinden sonra "önceki" her zaman önce şarkıyı baştan başlatır
+    // (kuyrukta birden çok şarkı olsa bile); ikinci basış önceki şarkıya geçer.
+    if (audio && audio.currentTime > 3) {
       audio.currentTime = 0;
       setCurrentTime(0);
       return;
@@ -1344,9 +1505,7 @@ export default function HeliosApp() {
     if (!audio.src) {
       setIsTrackLoading(true);
       try {
-        const localPath = await tauriInvoke("prepare_track", {
-          id: currentTrack.id,
-        });
+        const localPath = await tauriInvoke("prepare_track", prepareArgs(currentTrack));
         audio.src = toAssetUrl(localPath);
         audio.playbackRate = playbackRate;
         applyAudioSettings();
@@ -1600,6 +1759,55 @@ export default function HeliosApp() {
     }
   };
 
+  // Bir türü dene: o türden şarkıları bulup ilkini hemen çalar ve "denendi" olarak işaretler
+  const genreTokenRef = useRef(0);
+  const playGenre = useCallback(
+    async (genre) => {
+      if (!genre) return;
+      const token = ++genreTokenRef.current;
+      setGenreNow({ genre, tracks: [], loading: true, error: "" });
+      // "Şimdi deniyorsun" paneli sayfanın başında: aşağıdan tıklanınca da görünsün
+      mainScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      setTriedGenres((prev) => {
+        if (prev.has(genre.id)) return prev;
+        const next = new Set(prev);
+        next.add(genre.id);
+        try {
+          localStorage.setItem("mihon_tried_genres", JSON.stringify([...next]));
+        } catch {
+          /* yok say */
+        }
+        return next;
+      });
+      try {
+        const key = `genre_${genre.query.toLowerCase()}`;
+        let list = searchMemoryCache.get(key);
+        if (!list) {
+          const res = await tauriInvoke("search", { query: genre.query });
+          list = Array.isArray(res) ? res : [];
+          searchMemoryCache.set(key, list);
+        }
+        if (token !== genreTokenRef.current) return;
+        setGenreNow({ genre, tracks: list, loading: false, error: list.length ? "" : "Bu tür için şarkı bulunamadı" });
+        if (list.length > 0) {
+          isRadioModeRef.current = false;
+          playTrackAtIndex(list, 0);
+        }
+      } catch (err) {
+        if (token !== genreTokenRef.current) return;
+        setGenreNow({ genre, tracks: [], loading: false, error: String(err?.message || err) });
+      }
+    },
+    [playTrackAtIndex]
+  );
+
+  const playRandomGenre = useCallback(() => {
+    // Önce denenmemiş türlerden seç; hepsi denendiyse herhangi birinden
+    const pool = ALL_GENRES.filter((g) => !triedGenres.has(g.id));
+    const from = pool.length ? pool : ALL_GENRES;
+    playGenre(from[Math.floor(Math.random() * from.length)]);
+  }, [playGenre, triedGenres]);
+
   const mediaKeyDebounceRef = useRef(0);
 
   const triggerMediaAction = useCallback(
@@ -1613,6 +1821,12 @@ export default function HeliosApp() {
         handlePrev();
       } else if (action === "playpause") {
         togglePlayPause();
+      } else if (action === "play") {
+        // Açık "çal" komutu: zaten çalıyorsa hiçbir şey yapma (asla duraklatma)
+        const a = audioRef.current;
+        if (!a || !a.src || a.paused) togglePlayPause();
+      } else if (action === "pause") {
+        audioRef.current?.pause();
       } else if (action === "stop") {
         audioRef.current?.pause();
       }
@@ -1718,10 +1932,10 @@ export default function HeliosApp() {
     };
 
     safeSetHandler("play", () => {
-      if (audioRef.current?.paused) triggerMediaAction("playpause");
+      triggerMediaAction("play");
     });
     safeSetHandler("pause", () => {
-      if (audioRef.current && !audioRef.current.paused) triggerMediaAction("playpause");
+      triggerMediaAction("pause");
     });
     safeSetHandler("previoustrack", () => {
       triggerMediaAction("prev");
@@ -2121,14 +2335,14 @@ export default function HeliosApp() {
           playback_state: null,
         },
       }).catch(() => {});
-      await tauriInvoke("clear_cache").catch(() => {});
+      await tauriInvoke("clear_cache", { keepId: currentTrack?.id || null }).catch(() => {});
       await tauriInvoke("clear_discord_presence").catch(() => {});
       refreshCacheInfo();
       showToast("Tüm veriler ve önbellek temizlendi");
     } catch (e) {
       showToast(`Temizleme hatası: ${e}`, true);
     }
-  }, [refreshCacheInfo, showToast]);
+  }, [refreshCacheInfo, showToast, currentTrack?.id]);
 
   const nonEmptyPlaylists = useMemo(
     () => customPlaylists.filter((pl) => Array.isArray(pl.tracks) && pl.tracks.length > 0),
@@ -2163,12 +2377,12 @@ export default function HeliosApp() {
   }, [activeView, playlistFilter, displayedTracks, hasSearched, recentTracks]);
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden flex flex-col bg-[#09070f] text-[#f6f4fb] select-none">
+    <div className="relative h-screen w-screen overflow-hidden flex flex-col bg-th-bg text-th-fg select-none">
       {/* ===== ANA ALAN: SOL SADE MENÜ + FERAH ORTA SAHNE (SAĞ PANEL YOK) ===== */}
       <div className="relative z-10 flex-1 flex min-h-0 overflow-hidden">
-        {/* 1. SOL SADE KENAR ÇUBUĞU */}
-        {isLeftSidebarOpen ? (
-          <aside className="w-60 shrink-0 bg-[#09070f] border-r border-white/[0.07] hidden md:flex flex-col justify-between px-4 pt-6 pb-4">
+        {/* 1. SOL SADE KENAR ÇUBUĞU (telefonda gizli; alt sekmeler kullanılır) */}
+        {layoutMode !== "sidebar" ? null : isLeftSidebarOpen ? (
+          <aside className="w-60 shrink-0 bg-th-bg border-r border-white/[0.07] hidden md:flex flex-col justify-between px-4 pt-6 pb-4">
             <div className="flex flex-col flex-1 min-h-0">
               {/* Marka & Sürüm */}
               <div
@@ -2176,12 +2390,12 @@ export default function HeliosApp() {
                 className="flex items-center justify-between px-2 pb-6"
               >
                 <div data-tauri-drag-region className="flex items-center gap-2.5">
-                  <div className="w-[30px] h-[30px] rounded-[9px] bg-[#a78bfa] flex items-center justify-center text-[#120c1f]">
+                  <div className="w-[30px] h-[30px] rounded-[9px] bg-th-accent flex items-center justify-center text-th-surface">
                     <AudioLines size={16} strokeWidth={2.6} />
                   </div>
                   <span
                     data-tauri-drag-region
-                    className="font-display text-xl font-bold tracking-tight text-[#f6f4fb]"
+                    className="font-display text-xl font-bold tracking-tight text-th-fg"
                   >
                     Mihon
                   </span>
@@ -2194,8 +2408,8 @@ export default function HeliosApp() {
                     disabled={isCheckingUpdate || isInstallingUpdate}
                     className={`text-[10px] font-semibold px-2 py-0.5 rounded-full transition-colors ${
                       updateInfo?.has_update
-                        ? "bg-violet-500/30 text-violet-200 animate-pulse"
-                        : "bg-[#a78bfa]/15 text-[#c4b5fd] hover:bg-[#a78bfa]/25"
+                        ? "bg-th-accent/30 text-th-accent-pale animate-pulse"
+                        : "bg-th-accent/15 text-th-accent-soft hover:bg-th-accent/25"
                     }`}
                     title="Güncelleme Kontrolü"
                   >
@@ -2203,12 +2417,12 @@ export default function HeliosApp() {
                       ? "..."
                       : updateInfo?.has_update
                       ? `v${updateInfo.latest_version}`
-                      : `v${updateInfo?.current_version || "2.2.1"}`}
+                      : `v${updateInfo?.current_version || "0.3.0"}`}
                   </button>
                   <button
                     type="button"
                     onClick={() => setIsLeftSidebarOpen(false)}
-                    className="p-1 rounded-md text-[#9890ad] hover:text-white hover:bg-white/[0.05] transition-colors"
+                    className="p-1 rounded-md text-th-muted hover:text-white hover:bg-white/[0.05] transition-colors"
                     title="Menüyü Gizle"
                   >
                     <PanelLeftClose size={14} />
@@ -2227,13 +2441,13 @@ export default function HeliosApp() {
                   }}
                   className={`w-full flex items-center gap-3 px-3 h-11 rounded-[10px] text-sm transition-all ${
                     activeView === "home"
-                      ? "bg-[#a78bfa]/15 text-white font-semibold"
-                      : "text-[#9890ad] hover:text-white hover:bg-white/[0.04] font-medium"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
                   }`}
                 >
                   <Home
                     size={16}
-                    className={activeView === "home" ? "text-[#a78bfa]" : ""}
+                    className={activeView === "home" ? "text-th-accent" : ""}
                   />
                   <span>Ana Sayfa</span>
                 </button>
@@ -2242,20 +2456,20 @@ export default function HeliosApp() {
                   onClick={(e) => openSimilarRecommendations(currentTrack, e)}
                   className={`w-full flex items-center justify-between px-3 h-11 rounded-[10px] text-sm transition-all ${
                     activeView === "recommendations"
-                      ? "bg-[#a78bfa]/15 text-white font-semibold"
-                      : "text-[#9890ad] hover:text-white hover:bg-white/[0.04] font-medium"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
                   }`}
                 >
                   <span className="flex items-center gap-3">
                     <Sparkles
                       size={16}
                       className={
-                        activeView === "recommendations" ? "text-[#a78bfa]" : ""
+                        activeView === "recommendations" ? "text-th-accent" : ""
                       }
                     />
                     <span>AI Keşif</span>
                   </span>
-                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[#a78bfa]/15 text-[#c4b5fd]">
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-th-accent/15 text-th-accent-soft">
                     AI
                   </span>
                 </button>
@@ -2264,19 +2478,19 @@ export default function HeliosApp() {
                   onClick={() => setActiveView("liked")}
                   className={`w-full flex items-center justify-between px-3 h-11 rounded-[10px] text-sm transition-all ${
                     activeView === "liked"
-                      ? "bg-[#a78bfa]/15 text-white font-semibold"
-                      : "text-[#9890ad] hover:text-white hover:bg-white/[0.04] font-medium"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
                   }`}
                 >
                   <span className="flex items-center gap-3">
                     <Heart
                       size={16}
-                      className={activeView === "liked" ? "text-[#a78bfa]" : ""}
+                      className={activeView === "liked" ? "text-th-accent" : ""}
                     />
                     <span>Beğenilenler</span>
                   </span>
                   {likedTracks.length > 0 && (
-                    <span className="text-[11px] text-[#8f88a6]">
+                    <span className="text-[11px] text-th-muted2">
                       {likedTracks.length}
                     </span>
                   )}
@@ -2286,43 +2500,80 @@ export default function HeliosApp() {
                   onClick={() => setActiveView("recent")}
                   className={`w-full flex items-center justify-between px-3 h-11 rounded-[10px] text-sm transition-all ${
                     activeView === "recent"
-                      ? "bg-[#a78bfa]/15 text-white font-semibold"
-                      : "text-[#9890ad] hover:text-white hover:bg-white/[0.04] font-medium"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
                   }`}
                 >
                   <span className="flex items-center gap-3">
                     <Clock
                       size={16}
-                      className={activeView === "recent" ? "text-[#a78bfa]" : ""}
+                      className={activeView === "recent" ? "text-th-accent" : ""}
                     />
                     <span>Geçmiş</span>
                   </span>
                   {recentTracks.length > 0 && (
-                    <span className="text-[11px] text-[#8f88a6]">
+                    <span className="text-[11px] text-th-muted2">
                       {recentTracks.length}
                     </span>
                   )}
                 </button>
 
                 <button
+                  onClick={() => setActiveView("genres")}
+                  className={`w-full flex items-center justify-between px-3 h-11 rounded-[10px] text-sm transition-all ${
+                    activeView === "genres"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
+                  }`}
+                >
+                  <span className="flex items-center gap-3">
+                    <Globe
+                      size={16}
+                      className={activeView === "genres" ? "text-th-accent" : ""}
+                    />
+                    <span>Türler</span>
+                  </span>
+                  <span className="text-[11px] text-th-muted2">
+                    {triedGenres.size}/{ALL_GENRES.length}
+                  </span>
+                </button>
+
+                <button
                   onClick={() => setActiveView("playlists")}
                   className={`w-full flex items-center justify-between px-3 h-11 rounded-[10px] text-sm transition-all ${
                     activeView === "playlists"
-                      ? "bg-[#a78bfa]/15 text-white font-semibold"
-                      : "text-[#9890ad] hover:text-white hover:bg-white/[0.04] font-medium"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
                   }`}
                 >
                   <span className="flex items-center gap-3">
                     <ListMusic
                       size={16}
                       className={
-                        activeView === "playlists" ? "text-[#a78bfa]" : ""
+                        activeView === "playlists" ? "text-th-accent" : ""
                       }
                     />
                     <span>Çalma Listeleri</span>
                   </span>
-                  <span className="text-[11px] text-[#8f88a6]">
+                  <span className="text-[11px] text-th-muted2">
                     {customPlaylists.length}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setActiveView("themes")}
+                  className={`w-full flex items-center justify-between px-3 h-11 rounded-[10px] text-sm transition-all ${
+                    activeView === "themes"
+                      ? "bg-th-accent/15 text-white font-semibold"
+                      : "text-th-muted hover:text-white hover:bg-white/[0.04] font-medium"
+                  }`}
+                >
+                  <span className="flex items-center gap-3">
+                    <Palette
+                      size={16}
+                      className={activeView === "themes" ? "text-th-accent" : ""}
+                    />
+                    <span>Temalar</span>
                   </span>
                 </button>
               </nav>
@@ -2331,13 +2582,13 @@ export default function HeliosApp() {
 
               {/* Listelerim */}
               <div className="flex items-center justify-between px-2.5 pb-2.5">
-                <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#8f88a6]">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-th-muted2">
                   Listelerim
                 </span>
                 <div className="flex items-center gap-1">
                   <button
                     onClick={() => setIsSpotifyModalOpen(true)}
-                    className="w-6 h-6 rounded-md text-[#9890ad] hover:text-emerald-400 hover:bg-white/[0.05] flex items-center justify-center transition-colors"
+                    className="w-6 h-6 rounded-md text-th-muted hover:text-emerald-400 hover:bg-white/[0.05] flex items-center justify-center transition-colors"
                     title="Spotify Listelerimi Aktar"
                   >
                     <Disc3 size={13} />
@@ -2348,7 +2599,7 @@ export default function HeliosApp() {
                       setNewPlaylistName("");
                       setIsCreateModalOpen(true);
                     }}
-                    className="w-6 h-6 rounded-md text-[#9890ad] hover:text-white hover:bg-white/[0.05] flex items-center justify-center transition-colors"
+                    className="w-6 h-6 rounded-md text-th-muted hover:text-white hover:bg-white/[0.05] flex items-center justify-center transition-colors"
                     title="Yeni Liste Oluştur"
                   >
                     <Plus size={14} />
@@ -2364,7 +2615,7 @@ export default function HeliosApp() {
                       setNewPlaylistName("");
                       setIsCreateModalOpen(true);
                     }}
-                    className="w-full px-3 py-2.5 rounded-lg border border-dashed border-white/10 hover:border-[#a78bfa]/40 text-left text-xs text-[#9890ad] hover:text-white transition-colors"
+                    className="w-full px-3 py-2.5 rounded-lg border border-dashed border-white/10 hover:border-th-accent/40 text-left text-xs text-th-muted hover:text-white transition-colors"
                   >
                     + İlk Listeni Oluştur
                   </button>
@@ -2383,18 +2634,18 @@ export default function HeliosApp() {
                         }}
                         className={`group flex items-center justify-between px-2.5 py-2 rounded-[9px] cursor-pointer text-[13px] transition-colors ${
                           isSelected
-                            ? "bg-[#a78bfa]/15 text-white font-medium"
-                            : "text-[#9890ad] hover:bg-white/[0.04] hover:text-white"
+                            ? "bg-th-accent/15 text-white font-medium"
+                            : "text-th-muted hover:bg-white/[0.04] hover:text-white"
                         }`}
                       >
                         <span className="truncate pr-2">{pl.name}</span>
                         <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[11px] text-[#8f88a6] group-hover:hidden">
+                          <span className="text-[11px] text-th-muted2 group-hover:hidden">
                             {pl.tracks.length}
                           </span>
                           <button
                             onClick={(e) => handleDeletePlaylist(pl.id, e)}
-                            className="hidden group-hover:flex p-1 rounded text-[#9890ad] hover:text-rose-400"
+                            className="hidden group-hover:flex p-1 rounded text-th-muted hover:text-rose-400"
                             title="Listeyi Sil"
                           >
                             <Trash2 size={12} />
@@ -2420,7 +2671,7 @@ export default function HeliosApp() {
                       window.open("https://github.com/ArtoMoon/Mihon", "_blank")
                     )
                   }
-                  className="flex-1 h-8 px-2.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.065] hover:border-white/15 text-[#9890ad] hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] font-medium transition-all"
+                  className="flex-1 h-8 px-2.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.065] hover:border-white/15 text-th-muted hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] font-medium transition-all"
                   title="GitHub Sayfasına Git (ArtoMoon/Mihon)"
                 >
                   <svg
@@ -2444,7 +2695,7 @@ export default function HeliosApp() {
                       window.open("https://discord.gg/PXZg8KueSu", "_blank")
                     )
                   }
-                  className="flex-1 h-8 px-2.5 rounded-lg bg-[#5865F2]/10 hover:bg-[#5865F2]/25 border border-[#5865F2]/25 hover:border-[#5865F2]/50 text-[#c7ccff] hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] font-medium transition-all"
+                  className="flex-1 h-8 px-2.5 rounded-lg bg-[#5865F2]/10 hover:bg-[#5865F2]/25 border border-[#5865F2]/25 hover:border-[#5865F2]/50 text-th-accent-soft hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] font-medium transition-all"
                   title="Öneri & Destek İçin Discord Sunucumuza Katıl"
                 >
                   <svg
@@ -2460,7 +2711,7 @@ export default function HeliosApp() {
                 </button>
               </div>
 
-              <div className="flex items-center justify-between px-0.5 text-[11px] text-[#8f88a6]">
+              <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => {
@@ -2472,34 +2723,65 @@ export default function HeliosApp() {
                         : "Discord Rich Presence kapatıldı"
                     );
                   }}
-                  className="inline-flex items-center gap-1.5 text-[#9890ad] hover:text-white transition-colors"
-                  title="Discord Rich Presence Aç/Kapat"
+                  className="h-8 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.06] inline-flex items-center justify-center gap-1.5 text-th-muted hover:text-white transition-colors"
+                  title={`Discord Rich Presence: ${
+                    discordEnabled
+                      ? discordConnected
+                        ? "açık, bağlı"
+                        : "açık, Discord bekleniyor"
+                      : "kapalı"
+                  } (tıkla: aç/kapat)`}
                 >
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                       discordEnabled && discordConnected
-                        ? "bg-[#a78bfa]"
+                        ? "bg-th-accent"
                         : discordEnabled
-                        ? "bg-[#a78bfa]/60"
+                        ? "bg-th-accent/50"
                         : "bg-white/20"
                     }`}
                   />
-                  <span>Discord RPC</span>
+                  <span>RPC</span>
                 </button>
 
-                <div className="flex items-center gap-1.5">
-                  <span title={`${cacheStats.files} şarkı önbellekte`}>
-                    {formatBytes(cacheStats.bytes)}
+                <div
+                  className="h-8 rounded-lg bg-white/[0.03] border border-white/[0.06] flex items-center justify-between px-1 text-th-muted tabular-nums"
+                  title={`Arka planda önden indirilecek şarkı sayısı: ${prefetchCount} (0 = kapalı)`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => changePrefetchCount(-1)}
+                    className="w-5 h-5 rounded flex items-center justify-center hover:bg-white/10 hover:text-white transition-colors"
+                    aria-label="Önden indirmeyi azalt"
+                  >
+                    <Minus size={11} />
+                  </button>
+                  <span className="inline-flex items-center gap-1">
+                    <Download size={11} className="opacity-70" />
+                    <span className="text-white font-semibold">{prefetchCount}</span>
                   </span>
                   <button
                     type="button"
-                    onClick={() => setIsResetModalOpen(true)}
-                    className="text-[#8f88a6] hover:text-rose-400 transition-colors"
-                    title="Tüm Verileri ve Önbelleği Temizle"
+                    onClick={() => changePrefetchCount(1)}
+                    className="w-5 h-5 rounded flex items-center justify-center hover:bg-white/10 hover:text-white transition-colors"
+                    aria-label="Önden indirmeyi artır"
                   >
-                    <Trash2 size={12} />
+                    <Plus size={11} />
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsResetModalOpen(true)}
+                  className="group h-8 rounded-lg bg-white/[0.03] hover:bg-rose-500/10 border border-white/[0.06] hover:border-rose-400/30 inline-flex items-center justify-center gap-1.5 text-th-muted hover:text-rose-300 transition-colors tabular-nums"
+                  title={`${cacheStats.files} şarkı önbellekte (${formatBytes(
+                    cacheStats.bytes
+                  )}). Tıkla: verileri ve önbelleği temizle`}
+                >
+                  <HardDrive size={11} className="opacity-70 group-hover:hidden" />
+                  <Trash2 size={11} className="hidden group-hover:block" />
+                  <span>{formatBytes(cacheStats.bytes)}</span>
+                </button>
               </div>
             </div>
           </aside>
@@ -2507,7 +2789,7 @@ export default function HeliosApp() {
           <button
             type="button"
             onClick={() => setIsLeftSidebarOpen(true)}
-            className="w-9 shrink-0 bg-[#110d1b]/75 hover:bg-[#171224] border-r border-white/[0.065] hidden md:flex items-center justify-center text-[#9890ad] hover:text-white transition-colors"
+            className="w-9 shrink-0 bg-th-surface/75 hover:bg-th-surface2 border-r border-white/[0.065] hidden md:flex items-center justify-center text-th-muted hover:text-white transition-colors"
             title="Menüyü Aç"
           >
             <PanelLeftOpen size={15} />
@@ -2516,6 +2798,10 @@ export default function HeliosApp() {
 
         {/* 2. FERAH ORTA SAHNE */}
         <main className="flex-1 min-w-0 flex flex-col">
+          {/* Açık bir üst çubuk menüsü varsa dışına tıklayınca kapat */}
+          {navMenu && (
+            <div className="fixed inset-0 z-30" onClick={() => setNavMenu(null)} />
+          )}
           {/* Üst Sade Çubuk */}
           <header
             data-tauri-drag-region
@@ -2526,7 +2812,7 @@ export default function HeliosApp() {
                 type="button"
                 onClick={goBack}
                 aria-label="Geri"
-                className="md:hidden -ml-1.5 w-10 h-11 shrink-0 flex items-center justify-center rounded-full text-[#d4cfe3] active:bg-white/[0.08]"
+                className="md:hidden -ml-1.5 w-10 h-11 shrink-0 flex items-center justify-center rounded-full text-th-fg2 active:bg-white/[0.08]"
               >
                 <ChevronLeft size={24} />
               </button>
@@ -2537,15 +2823,17 @@ export default function HeliosApp() {
                 if (!searchQuery.trim()) return;
                 setHasSearched(true);
                 setActiveView("home");
+                lastSearchQueryRef.current = searchQuery.trim();
                 performSearch(
                   searchQuery,
                   `“${searchQuery.trim()}”`,
-                  "Anlık arama sonuçları"
+                  "Anlık arama sonuçları",
+                  searchSource
                 );
               }}
-              className="flex items-center gap-2.5 w-full md:max-w-sm h-11 md:h-9 px-3.5 rounded-[11px] bg-white/[0.04] focus-within:bg-[#171224] border border-white/[0.065] focus-within:border-[#a78bfa]/40 transition-all"
+              className="flex items-center gap-2.5 w-full md:max-w-sm h-11 md:h-9 px-3.5 rounded-[11px] bg-white/[0.04] focus-within:bg-th-surface2 border border-white/[0.065] focus-within:border-th-accent/40 transition-all"
             >
-              <Search size={14} className="text-[#9890ad] shrink-0" />
+              <Search size={14} className="text-th-muted shrink-0" />
               <input
                 ref={searchInputRef}
                 type="text"
@@ -2555,7 +2843,7 @@ export default function HeliosApp() {
                   if (!e.target.value.trim()) setHasSearched(false);
                 }}
                 placeholder="Şarkı, sanatçı veya albüm ara..."
-                className="w-full bg-transparent text-[15px] md:text-[13px] text-[#f6f4fb] placeholder:text-[#8f88a6] focus:outline-none"
+                className="w-full bg-transparent text-[15px] md:text-[13px] text-th-fg placeholder:text-th-muted2 focus:outline-none"
               />
               {searchQuery ? (
                 <button
@@ -2564,12 +2852,12 @@ export default function HeliosApp() {
                     setSearchQuery("");
                     setHasSearched(false);
                   }}
-                  className="text-[#9890ad] hover:text-white"
+                  className="text-th-muted hover:text-white"
                 >
                   <X size={13} />
                 </button>
               ) : (
-                <span className="hidden md:inline text-[10px] text-[#8f88a6] px-1.5 py-0.5 rounded border border-white/[0.065] shrink-0">
+                <span className="hidden md:inline text-[10px] text-th-muted2 px-1.5 py-0.5 rounded border border-white/[0.065] shrink-0">
                   Ctrl K
                 </span>
               )}
@@ -2583,42 +2871,151 @@ export default function HeliosApp() {
                 }
                 className={`h-8 px-3 rounded-[9px] border text-xs font-medium inline-flex items-center gap-1.5 transition-all ${
                   activeView === "lyrics"
-                    ? "bg-[#a78bfa]/15 text-white border-[#a78bfa]/40"
-                    : "bg-transparent text-[#9890ad] border-white/[0.065] hover:text-white hover:bg-white/[0.04]"
+                    ? "bg-th-accent/15 text-white border-th-accent/40"
+                    : "bg-transparent text-th-muted border-white/[0.065] hover:text-white hover:bg-white/[0.04]"
                 }`}
               >
                 <MicVocal size={13} />
-                <span>Sözler</span>
+                <span className={layoutMode === "navbar" ? "hidden min-[1480px]:inline" : ""}>Sözler</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => handleToggleFullscreenMode(false)}
-                className="h-8 px-3 rounded-[9px] border border-white/[0.065] bg-transparent text-[#9890ad] hover:text-white hover:bg-white/[0.04] hover:border-[#a78bfa]/35 text-xs font-medium inline-flex items-center gap-1.5 transition-all"
+                className="h-8 px-3 rounded-[9px] border border-white/[0.065] bg-transparent text-th-muted hover:text-white hover:bg-white/[0.04] hover:border-th-accent/35 text-xs font-medium inline-flex items-center gap-1.5 transition-all"
                 title="Tam Ekran Modu (F11)"
               >
                 <Maximize2 size={13} />
-                <span>Tam Ekran</span>
+                <span className={layoutMode === "navbar" ? "hidden min-[1480px]:inline" : ""}>Tam Ekran</span>
               </button>
+
+              {layoutMode === "navbar" && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setNavMenu(navMenu === "more" ? null : "more")}
+                    className={`w-8 h-8 rounded-[9px] flex items-center justify-center transition-colors ${
+                      navMenu === "more" ? "bg-white/[0.06] text-white" : "text-th-muted hover:text-white hover:bg-white/[0.06]"
+                    }`}
+                    title="Diğer"
+                  >
+                    <MoreHorizontal size={16} />
+                  </button>
+                  {navMenu === "more" && (
+                    <div className="absolute right-0 top-[calc(100%+10px)] z-50 w-72 p-1.5 rounded-[14px] bg-th-surface/95 backdrop-blur-xl border border-white/10 shadow-2xl text-[13px]">
+                      <div className="px-2 pt-1.5 pb-2 text-[10px] font-bold uppercase tracking-[0.08em] text-th-muted2">Hızlı Tema</div>
+                      <div className="grid grid-cols-9 gap-1.5 px-2 pb-2">
+                        {THEMES.map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            title={t.name}
+                            onClick={() => selectTheme(t.id)}
+                            className={`aspect-square rounded-full border-2 ${themeId === t.id ? "border-white" : "border-transparent"}`}
+                            style={{
+                              background: `linear-gradient(135deg, ${t.colors.accent} 50%, ${t.colors.surface} 50%)`,
+                              outline: "1px solid rgba(255,255,255,0.12)",
+                            }}
+                          />
+                        ))}
+                      </div>
+                      <div className="h-px bg-white/[0.065] my-1.5 mx-1" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !discordEnabled;
+                          setDiscordEnabled(next);
+                          showToast(next ? "Discord Rich Presence aktif" : "Discord Rich Presence kapatıldı");
+                        }}
+                        className="w-full h-9 px-2.5 rounded-[9px] flex items-center gap-2.5 text-th-fg2 hover:text-white hover:bg-white/[0.05]"
+                      >
+                        <span className={`w-2 h-2 rounded-full ${discordEnabled ? "bg-th-accent" : "bg-white/20"}`} />
+                        Discord RPC
+                        <span className="ml-auto text-[11px] text-th-muted2">{discordEnabled ? "Açık" : "Kapalı"}</span>
+                      </button>
+                      <div className="w-full h-9 px-2.5 rounded-[9px] flex items-center gap-2.5 text-th-fg2" title="Arka planda önceden indirilecek sonraki şarkı sayısı (0 = kapalı)">
+                        <Download size={14} />
+                        Önden indir
+                        <div className="ml-auto flex items-center gap-1">
+                          <button type="button" onClick={() => prefetchCount > 0 && changePrefetchCount(-1)} className="w-6 h-6 rounded-md bg-white/[0.06] hover:bg-th-accent/25 font-bold">−</button>
+                          <span className="w-5 text-center font-bold text-white tabular-nums">{prefetchCount}</span>
+                          <button type="button" onClick={() => prefetchCount < 9 && changePrefetchCount(1)} className="w-6 h-6 rounded-md bg-white/[0.06] hover:bg-th-accent/25 font-bold">+</button>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNavMenu(null);
+                          setIsResetModalOpen(true);
+                        }}
+                        className="w-full h-9 px-2.5 rounded-[9px] flex items-center gap-2.5 text-th-fg2 hover:text-white hover:bg-white/[0.05]"
+                      >
+                        <Trash2 size={14} />
+                        Önbelleği Temizle
+                        <span className="ml-auto text-[11px] text-th-muted2">{formatBytes(cacheStats.bytes)}</span>
+                      </button>
+                      <div className="h-px bg-white/[0.065] my-1.5 mx-1" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          tauriInvoke("open_external_url", { url: "https://github.com/ArtoMoon/Mihon" }).catch(() =>
+                            window.open("https://github.com/ArtoMoon/Mihon", "_blank")
+                          )
+                        }
+                        className="w-full h-9 px-2.5 rounded-[9px] flex items-center gap-2.5 text-th-fg2 hover:text-white hover:bg-white/[0.05]"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.69 5.41-5.26 5.69.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
+                        </svg>
+                        GitHub
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          tauriInvoke("open_external_url", { url: "https://discord.gg/PXZg8KueSu" }).catch(() =>
+                            window.open("https://discord.gg/PXZg8KueSu", "_blank")
+                          )
+                        }
+                        className="w-full h-9 px-2.5 rounded-[9px] flex items-center gap-2.5 text-th-fg2 hover:text-white hover:bg-white/[0.05]"
+                      >
+                        <Sparkles size={14} />
+                        Öneri &amp; Destek (Discord)
+                      </button>
+                      <div className="h-px bg-white/[0.065] my-1.5 mx-1" />
+                      <button
+                        type="button"
+                        onClick={() => selectLayout("sidebar")}
+                        className="w-full h-9 px-2.5 rounded-[9px] flex items-center gap-2.5 text-th-fg2 hover:text-white hover:bg-white/[0.05]"
+                      >
+                        <PanelLeft size={14} />
+                        Kenar çubuğu düzenine dön
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="flex items-center gap-0.5 pl-2 ml-1 border-l border-white/[0.065]">
                 <button
                   onClick={() => tauriInvoke("minimize_window").catch(() => {})}
-                  className="w-7 h-7 rounded-md hover:bg-white/[0.06] flex items-center justify-center text-[#9890ad] hover:text-white transition-colors"
+                  className="w-7 h-7 rounded-md hover:bg-white/[0.06] flex items-center justify-center text-th-muted hover:text-white transition-colors"
                   title="Küçült"
                 >
                   <Minus size={13} />
                 </button>
                 <button
                   onClick={() => tauriInvoke("toggle_maximize").catch(() => {})}
-                  className="w-7 h-7 rounded-md hover:bg-white/[0.06] flex items-center justify-center text-[#9890ad] hover:text-white transition-colors"
+                  className="w-7 h-7 rounded-md hover:bg-white/[0.06] flex items-center justify-center text-th-muted hover:text-white transition-colors"
                   title="Büyüt"
                 >
                   <Square size={11} />
                 </button>
                 <button
-                  onClick={() => tauriInvoke("close_window").catch(() => {})}
-                  className="w-7 h-7 rounded-md hover:bg-rose-600/80 flex items-center justify-center text-[#9890ad] hover:text-white transition-colors"
+                  onClick={() => {
+                    persistPlaybackState();
+                    tauriInvoke("close_window").catch(() => {});
+                  }}
+                  className="w-7 h-7 rounded-md hover:bg-rose-600/80 flex items-center justify-center text-th-muted hover:text-white transition-colors"
                   title="Kapat"
                 >
                   <X size={14} />
@@ -2634,7 +3031,7 @@ export default function HeliosApp() {
           >
             {/* SANATÇI SAYFASI */}
             {activeView === "artist" && (
-              <section className="rounded-[20px] p-6 bg-[#140f22] border border-white/[0.065] flex items-center justify-between gap-5">
+              <section className="rounded-[20px] p-6 bg-th-surface border border-white/[0.065] flex items-center justify-between gap-5">
                 <div className="flex items-center gap-5">
                   <TrackArtwork
                     track={
@@ -2649,12 +3046,12 @@ export default function HeliosApp() {
                   />
                   <div>
                     <div className="flex items-center gap-3">
-                      <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#a78bfa]">
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-th-accent">
                         Sanatçı
                       </span>
                       <button
                         onClick={goBack}
-                        className="hidden md:inline text-xs text-[#9890ad] hover:text-white"
+                        className="hidden md:inline text-xs text-th-muted hover:text-white"
                       >
                         ← Geri
                       </button>
@@ -2662,7 +3059,7 @@ export default function HeliosApp() {
                     <h1 className="font-display tracking-tight text-2xl font-bold tracking-tight text-white mt-0.5">
                       {selectedArtistName}
                     </h1>
-                    <p className="text-xs text-[#9890ad] mt-0.5">
+                    <p className="text-xs text-th-muted mt-0.5">
                       {isLoadingArtist
                         ? "Parçalar yükleniyor..."
                         : `${artistTracks.length} popüler parça${
@@ -2693,10 +3090,10 @@ export default function HeliosApp() {
                         className="w-36 h-36 rounded-xl transition-transform group-hover:scale-[1.03]"
                         iconSize={30}
                       />
-                      <div className="mt-2 text-sm font-medium text-white truncate group-hover:text-[#a78bfa]">
+                      <div className="mt-2 text-sm font-medium text-white truncate group-hover:text-th-accent">
                         {album.title}
                       </div>
-                      <div className="text-xs text-[#9890ad] truncate">
+                      <div className="text-xs text-th-muted truncate">
                         {[album.kind, album.year].filter(Boolean).join(" • ")}
                       </div>
                     </button>
@@ -2707,7 +3104,7 @@ export default function HeliosApp() {
 
             {/* ALBÜM SAYFASI */}
             {activeView === "album" && albumPage && (
-              <section className="rounded-[20px] p-6 bg-[#140f22] border border-white/[0.065] flex items-center gap-5">
+              <section className="rounded-[20px] p-6 bg-th-surface border border-white/[0.065] flex items-center gap-5">
                 <TrackArtwork
                   track={{ id: "", thumbnail: albumPage.thumbnail }}
                   className="w-28 h-28 rounded-xl shadow-lg shadow-black/40"
@@ -2715,12 +3112,12 @@ export default function HeliosApp() {
                 />
                 <div className="min-w-0">
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#a78bfa]">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-th-accent">
                       {albumPage.kind || "Albüm"}
                     </span>
                     <button
                       onClick={goBack}
-                      className="hidden md:inline text-xs text-[#9890ad] hover:text-white"
+                      className="hidden md:inline text-xs text-th-muted hover:text-white"
                     >
                       ← Geri
                     </button>
@@ -2728,7 +3125,7 @@ export default function HeliosApp() {
                   <h1 className="font-display tracking-tight text-2xl font-bold text-white mt-0.5 truncate">
                     {albumPage.title}
                   </h1>
-                  <p className="text-xs text-[#9890ad] mt-0.5">
+                  <p className="text-xs text-th-muted mt-0.5">
                     {[
                       albumPage.artist,
                       albumPage.year,
@@ -2743,7 +3140,7 @@ export default function HeliosApp() {
 
             {/* AI KEŞİF SAYFASI */}
             {activeView === "recommendations" && (
-              <section className="rounded-[20px] p-6 bg-gradient-to-br from-[#18112b] via-[#110d1b] to-[#1d1433] border border-white/[0.065] flex flex-wrap items-center justify-between gap-4">
+              <section className="rounded-[20px] p-6 bg-gradient-to-br from-th-surface2 via-th-surface to-th-surface2 border border-white/[0.065] flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-4 min-w-0 flex-1">
                   <TrackArtwork
                     track={recommendationMeta?.seedTrack || recommendedTracks[0]}
@@ -2751,7 +3148,7 @@ export default function HeliosApp() {
                     iconSize={22}
                   />
                   <div className="min-w-0">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#a78bfa]">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-th-accent">
                       Akıllı AI Radyo • {recommendationMeta?.detected_genre || "Benzer Akış"}
                     </span>
                     <h1 className="font-display tracking-tight text-xl font-bold text-white truncate mt-0.5">
@@ -2772,7 +3169,7 @@ export default function HeliosApp() {
                         showToast("Yeni benzer parçalar ekleniyor...");
                         await extendQueueWithSimilar(seed, recommendedTracks);
                       }}
-                      className="h-9 px-4 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] text-[#09070f] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                      className="h-9 px-4 rounded-full bg-th-fg hover:bg-th-accent-pale text-th-bg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
                       <Sparkles size={13} />
                       <span>+ Daha Fazla</span>
@@ -2792,7 +3189,7 @@ export default function HeliosApp() {
                         saveCustomPlaylists([created, ...customPlaylists]);
                         showToast(`“${plName}” kaydedildi`);
                       }}
-                      className="h-9 px-4 rounded-full border border-white/[0.08] bg-white/[0.04] hover:bg-[#a78bfa]/15 text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+                      className="h-9 px-4 rounded-full border border-white/[0.08] bg-white/[0.04] hover:bg-th-accent/15 text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors"
                     >
                       <FolderPlus size={13} />
                       <span>Kaydet</span>
@@ -2804,7 +3201,7 @@ export default function HeliosApp() {
 
             {/* DETAYLI ÇALMA LİSTESİ BAŞLIĞI (Playlist Detail) */}
             {activeView === "playlist-detail" && activePlaylistObj && (
-              <section className="rounded-[20px] p-6 bg-gradient-to-br from-[#18112b] via-[#110d1b] to-[#150e26] border border-white/[0.065] space-y-5">
+              <section className="rounded-[20px] p-6 bg-gradient-to-br from-th-surface2 via-th-surface to-th-surface2 border border-white/[0.065] space-y-5">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
                   <div className="flex items-center gap-5 min-w-0">
                     <TrackArtwork
@@ -2821,7 +3218,7 @@ export default function HeliosApp() {
                     />
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex items-center gap-2.5">
-                        <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#a78bfa]">
+                        <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-th-accent">
                           {activePlaylistObj.source === "spotify"
                             ? "Spotify Listesi"
                             : "Çalma Listesi"}
@@ -2833,7 +3230,7 @@ export default function HeliosApp() {
                             setHasSearched(false);
                             setActiveView("home");
                           }}
-                          className="text-xs text-[#9890ad] hover:text-white transition-colors"
+                          className="text-xs text-th-muted hover:text-white transition-colors"
                         >
                           ← Listelerime Dön
                         </button>
@@ -2841,7 +3238,7 @@ export default function HeliosApp() {
                       <h1 className="font-display tracking-tight text-2xl sm:text-3xl font-bold tracking-tight text-white truncate">
                         {activePlaylistObj.name}
                       </h1>
-                      <p className="text-xs text-[#9890ad]">
+                      <p className="text-xs text-th-muted">
                         {activePlaylistObj.tracks.length} şarkı •{" "}
                         {playlistTotalDurationLabel}
                       </p>
@@ -2854,7 +3251,7 @@ export default function HeliosApp() {
                             activePlaylistObj.tracks.length > 0 &&
                             playTrackAtIndex(activePlaylistObj.tracks, 0)
                           }
-                          className="h-9 px-5 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] disabled:opacity-40 text-[#09070f] text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                          className="h-9 px-5 rounded-full bg-th-fg hover:bg-th-accent-pale disabled:opacity-40 text-th-bg text-xs font-semibold inline-flex items-center gap-2 transition-colors"
                         >
                           <Play size={14} className="fill-current" />
                           <span>Tümünü Çal</span>
@@ -2886,7 +3283,7 @@ export default function HeliosApp() {
                                 e
                               )
                             }
-                            className="h-9 px-4 rounded-full border border-white/[0.08] bg-white/[0.04] hover:bg-[#a78bfa]/15 hover:border-[#a78bfa]/35 text-xs font-medium text-[#e9d5ff] inline-flex items-center gap-1.5 transition-colors"
+                            className="h-9 px-4 rounded-full border border-white/[0.08] bg-white/[0.04] hover:bg-th-accent/15 hover:border-th-accent/35 text-xs font-medium text-th-accent-pale inline-flex items-center gap-1.5 transition-colors"
                           >
                             <Sparkles size={13} />
                             <span>AI Benzerleri</span>
@@ -2898,7 +3295,7 @@ export default function HeliosApp() {
                           onClick={(e) =>
                             handleDeletePlaylist(activePlaylistObj.id, e)
                           }
-                          className="h-9 px-3.5 rounded-full border border-white/[0.065] hover:border-rose-500/40 hover:bg-rose-500/10 text-xs font-medium text-[#9890ad] hover:text-rose-300 inline-flex items-center gap-1.5 transition-colors"
+                          className="h-9 px-3.5 rounded-full border border-white/[0.065] hover:border-rose-500/40 hover:bg-rose-500/10 text-xs font-medium text-th-muted hover:text-rose-300 inline-flex items-center gap-1.5 transition-colors"
                           title="Listeyi Sil"
                         >
                           <Trash2 size={13} />
@@ -2909,20 +3306,20 @@ export default function HeliosApp() {
                   </div>
 
                   {/* Liste İçi Hızlı Arama */}
-                  <div className="flex items-center gap-2 w-full sm:w-60 h-9 px-3 rounded-[10px] bg-white/[0.04] border border-white/[0.07] focus-within:border-[#a78bfa]/40">
-                    <Search size={13} className="text-[#9890ad] shrink-0" />
+                  <div className="flex items-center gap-2 w-full sm:w-60 h-9 px-3 rounded-[10px] bg-white/[0.04] border border-white/[0.07] focus-within:border-th-accent/40">
+                    <Search size={13} className="text-th-muted shrink-0" />
                     <input
                       type="text"
                       value={playlistFilter}
                       onChange={(e) => setPlaylistFilter(e.target.value)}
                       placeholder="Bu listede ara..."
-                      className="w-full bg-transparent text-xs text-white placeholder:text-[#8f88a6] focus:outline-none"
+                      className="w-full bg-transparent text-xs text-white placeholder:text-th-muted2 focus:outline-none"
                     />
                     {playlistFilter && (
                       <button
                         type="button"
                         onClick={() => setPlaylistFilter("")}
-                        className="text-[#9890ad] hover:text-white"
+                        className="text-th-muted hover:text-white"
                       >
                         <X size={12} />
                       </button>
@@ -2939,7 +3336,7 @@ export default function HeliosApp() {
                   <div className="flex flex-col gap-2">
                     <p
                       suppressHydrationWarning
-                      className="text-sm text-[#a39cb8]"
+                      className="text-sm text-th-muted"
                     >
                       {new Date().toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long" })}
                     </p>
@@ -2955,7 +3352,7 @@ export default function HeliosApp() {
                         return "İyi akşamlar.";
                       })()}
                     </h1>
-                    <p className="text-sm text-[#a39cb8] mt-2">
+                    <p className="text-sm text-th-muted mt-2">
                       {nonEmptyPlaylists.length} çalma listesi
                     </p>
                   </div>
@@ -2973,7 +3370,7 @@ export default function HeliosApp() {
                         setNewPlaylistName("");
                         setIsCreateModalOpen(true);
                       }}
-                      className="h-8 px-3.5 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] text-[#09070f] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                      className="h-8 px-3.5 rounded-full bg-th-fg hover:bg-th-accent-pale text-th-bg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
                       <Plus size={13} />
                       <span>Yeni Liste</span>
@@ -2993,9 +3390,9 @@ export default function HeliosApp() {
                       key={label}
                       type="button"
                       onClick={onClick}
-                      className="flex items-center gap-2.5 min-h-[52px] px-3 rounded-xl bg-[#120e1d] active:bg-[#171224] text-sm font-semibold text-[#f6f4fb] text-left"
+                      className="flex items-center gap-2.5 min-h-[52px] px-3 rounded-xl bg-th-surface active:bg-th-surface2 text-sm font-semibold text-th-fg text-left"
                     >
-                      <Icon size={18} className="text-[#a78bfa] shrink-0" />
+                      <Icon size={18} className="text-th-accent shrink-0" />
                       <span className="truncate">{label}</span>
                     </button>
                   ))}
@@ -3003,8 +3400,8 @@ export default function HeliosApp() {
 
                 {nonEmptyPlaylists.length === 0 ? (
                   <div className="py-12 text-center rounded-2xl border border-dashed border-white/10">
-                    <ListMusic size={30} className="mx-auto text-[#8f88a6] mb-2" />
-                    <p className="text-sm text-[#9890ad]">
+                    <ListMusic size={30} className="mx-auto text-th-muted2 mb-2" />
+                    <p className="text-sm text-th-muted">
                       Henüz dolu bir çalma listen yok. Spotify&apos;dan aktarabilir veya yeni liste oluşturabilirsin.
                     </p>
                   </div>
@@ -3020,7 +3417,7 @@ export default function HeliosApp() {
                         }}
                         className="group cursor-pointer"
                       >
-                        <div className="relative aspect-square mb-3 rounded-2xl overflow-hidden ring-1 ring-white/[0.06] group-hover:ring-[#a78bfa]/40 transition-all">
+                        <div className="relative aspect-square mb-3 rounded-2xl overflow-hidden ring-1 ring-white/[0.06] group-hover:ring-th-accent/40 transition-all">
                           <TrackArtwork
                             track={
                               pl.cover
@@ -3036,7 +3433,7 @@ export default function HeliosApp() {
                               if (pl.tracks.length > 0)
                                 playTrackAtIndex(pl.tracks, 0);
                             }}
-                            className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-[#f6f4fb] text-[#09070f] flex items-center justify-center shadow-lg opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 transition-all"
+                            className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-th-fg text-th-bg flex items-center justify-center shadow-lg opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 transition-all"
                             title="Listeyi Çal"
                           >
                             <Play size={15} className="fill-current ml-0.5" />
@@ -3045,7 +3442,7 @@ export default function HeliosApp() {
                         <p className="text-sm font-semibold text-white truncate">
                           {pl.name}
                         </p>
-                        <p className="text-xs text-[#8f88a6] mt-0.5">
+                        <p className="text-xs text-th-muted2 mt-0.5">
                           {pl.tracks.length} şarkı
                         </p>
                       </div>
@@ -3074,7 +3471,7 @@ export default function HeliosApp() {
                         setNewPlaylistName("");
                         setIsCreateModalOpen(true);
                       }}
-                      className="h-9 px-4 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] text-[#09070f] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                      className="h-9 px-4 rounded-full bg-th-fg hover:bg-th-accent-pale text-th-bg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
                       <Plus size={14} />
                       <span>Yeni Liste</span>
@@ -3087,6 +3484,12 @@ export default function HeliosApp() {
                   {[
                     { label: "Beğenilenler", meta: `${likedTracks.length} şarkı`, icon: Heart, view: "liked" },
                     { label: "Geçmiş", meta: `${recentTracks.length} şarkı`, icon: Clock, view: "recent" },
+                    {
+                      label: "Temalar",
+                      meta: THEMES.find((t) => t.id === themeId)?.name || "Özel renk",
+                      icon: Palette,
+                      view: "themes",
+                    },
                   ].map(({ label, meta, icon: Icon, view }) => (
                     <button
                       key={view}
@@ -3094,16 +3497,50 @@ export default function HeliosApp() {
                       onClick={() => setActiveView(view)}
                       className="flex items-center gap-3.5 min-h-[68px] text-left"
                     >
-                      <span className="w-14 h-14 rounded-xl bg-[#a78bfa]/15 flex items-center justify-center shrink-0">
-                        <Icon size={22} className="text-[#a78bfa]" />
+                      <span className="w-14 h-14 rounded-xl bg-th-accent/15 flex items-center justify-center shrink-0">
+                        <Icon size={22} className="text-th-accent" />
                       </span>
                       <span className="flex-1 min-w-0 flex flex-col">
-                        <span className="text-[15px] font-semibold text-[#f6f4fb]">{label}</span>
-                        <span className="text-[13px] text-[#a39cb8]">{meta}</span>
+                        <span className="text-[15px] font-semibold text-th-fg">{label}</span>
+                        <span className="text-[13px] text-th-muted">{meta}</span>
                       </span>
-                      <ChevronRight size={18} className="text-[#a39cb8]" />
+                      <ChevronRight size={18} className="text-th-muted" />
                     </button>
                   ))}
+                  <div className="flex items-center gap-3.5 min-h-[68px]">
+                    <span className="w-14 h-14 rounded-xl bg-white/[0.05] flex items-center justify-center shrink-0">
+                      <Download size={22} className="text-th-fg2" />
+                    </span>
+                    <span className="flex-1 min-w-0 flex flex-col">
+                      <span className="text-[15px] font-semibold text-th-fg">Önden indir</span>
+                      <span className="text-[13px] text-th-muted">
+                        {prefetchCount === 0
+                          ? "Kapalı"
+                          : `Sıradaki ${prefetchCount} şarkı arka planda iner`}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => changePrefetchCount(-1)}
+                        aria-label="Önden indirmeyi azalt"
+                        className="w-10 h-10 rounded-full bg-white/[0.06] active:bg-white/[0.12] flex items-center justify-center text-th-fg2"
+                      >
+                        <Minus size={16} />
+                      </button>
+                      <span className="w-6 text-center text-[15px] font-semibold text-white tabular-nums">
+                        {prefetchCount}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => changePrefetchCount(1)}
+                        aria-label="Önden indirmeyi artır"
+                        className="w-10 h-10 rounded-full bg-white/[0.06] active:bg-white/[0.12] flex items-center justify-center text-th-fg2"
+                      >
+                        <Plus size={16} />
+                      </button>
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={handleCheckOrInstallUpdate}
@@ -3112,16 +3549,16 @@ export default function HeliosApp() {
                   >
                     <span className="w-14 h-14 rounded-xl bg-white/[0.05] flex items-center justify-center shrink-0">
                       {isCheckingUpdate ? (
-                        <Loader2 size={22} className="animate-spin text-[#a78bfa]" />
+                        <Loader2 size={22} className="animate-spin text-th-accent" />
                       ) : (
-                        <Download size={22} className={updateInfo?.has_update ? "text-emerald-300" : "text-[#d4cfe3]"} />
+                        <Download size={22} className={updateInfo?.has_update ? "text-emerald-300" : "text-th-fg2"} />
                       )}
                     </span>
                     <span className="flex-1 min-w-0 flex flex-col">
-                      <span className="text-[15px] font-semibold text-[#f6f4fb]">
+                      <span className="text-[15px] font-semibold text-th-fg">
                         {updateInfo?.has_update ? "Güncelleme var" : "Güncellemeleri kontrol et"}
                       </span>
-                      <span className="text-[13px] text-[#a39cb8]">
+                      <span className="text-[13px] text-th-muted">
                         {updateInfo?.has_update
                           ? `v${updateInfo.current_version} → v${updateInfo.latest_version}`
                           : updateInfo?.current_version
@@ -3129,7 +3566,7 @@ export default function HeliosApp() {
                           : "Yeni sürüm var mı bak"}
                       </span>
                     </span>
-                    <ChevronRight size={18} className="text-[#a39cb8]" />
+                    <ChevronRight size={18} className="text-th-muted" />
                   </button>
                   <button
                     type="button"
@@ -3143,21 +3580,21 @@ export default function HeliosApp() {
                       <Trash2 size={22} className="text-rose-300" />
                     </span>
                     <span className="flex-1 min-w-0 flex flex-col">
-                      <span className="text-[15px] font-semibold text-[#f6f4fb]">Önbelleği temizle</span>
-                      <span className="text-[13px] text-[#a39cb8]">
+                      <span className="text-[15px] font-semibold text-th-fg">Önbelleği temizle</span>
+                      <span className="text-[13px] text-th-muted">
                         {cacheStats.files > 0
                           ? `${cacheStats.files} şarkı • ${formatBytes(cacheStats.bytes)}`
                           : "Önbellek boş"}
                       </span>
                     </span>
-                    <ChevronRight size={18} className="text-[#a39cb8]" />
+                    <ChevronRight size={18} className="text-th-muted" />
                   </button>
                 </div>
 
                 {customPlaylists.length === 0 ? (
                   <div className="py-16 text-center rounded-2xl border border-dashed border-white/10">
-                    <ListMusic size={34} className="mx-auto text-[#8f88a6] mb-3" />
-                    <p className="text-sm font-medium text-[#9890ad]">
+                    <ListMusic size={34} className="mx-auto text-th-muted2 mb-3" />
+                    <p className="text-sm font-medium text-th-muted">
                       Henüz çalma listen yok
                     </p>
                   </div>
@@ -3173,7 +3610,7 @@ export default function HeliosApp() {
                         }}
                         className="group cursor-pointer"
                       >
-                        <div className="relative aspect-square mb-3 rounded-2xl overflow-hidden ring-1 ring-white/[0.06] group-hover:ring-[#a78bfa]/40 transition-all">
+                        <div className="relative aspect-square mb-3 rounded-2xl overflow-hidden ring-1 ring-white/[0.06] group-hover:ring-th-accent/40 transition-all">
                           <TrackArtwork
                             track={
                               pl.cover
@@ -3189,7 +3626,7 @@ export default function HeliosApp() {
                               if (pl.tracks.length > 0)
                                 playTrackAtIndex(pl.tracks, 0);
                             }}
-                            className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-[#f6f4fb] text-[#09070f] flex items-center justify-center shadow-lg opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 transition-all"
+                            className="absolute right-2.5 bottom-2.5 w-9 h-9 rounded-full bg-th-fg text-th-bg flex items-center justify-center shadow-lg opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 transition-all"
                           >
                             <Play size={15} className="fill-current ml-0.5" />
                           </button>
@@ -3197,7 +3634,7 @@ export default function HeliosApp() {
                         <p className="text-sm font-semibold text-white truncate">
                           {pl.name}
                         </p>
-                        <p className="text-xs text-[#8f88a6] mt-0.5">
+                        <p className="text-xs text-th-muted2 mt-0.5">
                           {pl.tracks.length} parça
                         </p>
                       </div>
@@ -3205,6 +3642,35 @@ export default function HeliosApp() {
                   </div>
                 )}
               </section>
+            )}
+
+            {/* DÜNYA MÜZİK TÜRLERİ */}
+            {activeView === "genres" && (
+              <GenresView
+                currentTrack={currentTrack}
+                genreFilter={genreFilter}
+                setGenreFilter={setGenreFilter}
+                genreNow={genreNow}
+                setGenreNow={setGenreNow}
+                genreRegion={genreRegion}
+                setGenreRegion={setGenreRegion}
+                playGenre={playGenre}
+                playRandomGenre={playRandomGenre}
+                playTrackAtIndex={playTrackAtIndex}
+                triedGenres={triedGenres}
+              />
+            )}
+
+            {/* TEMALAR */}
+            {activeView === "themes" && (
+              <ThemesView
+                showLayout={false}
+                themeId={themeId}
+                customAccent={customAccent}
+                selectTheme={selectTheme}
+                layoutMode={layoutMode}
+                selectLayout={selectLayout}
+              />
             )}
 
             {/* SADE SENKRONİZE ŞARKI SÖZLERİ (Çerçevesiz, Scrollbar'sız, Ortalanmış) */}
@@ -3216,13 +3682,13 @@ export default function HeliosApp() {
                 >
                   <div className="max-w-3xl mx-auto space-y-6">
                     {!currentTrack ? (
-                      <div className="py-24 text-center text-[#8f88a6]">
+                      <div className="py-24 text-center text-th-muted2">
                         <MicVocal size={34} className="mx-auto mb-3 opacity-50" />
                         <p className="text-sm font-medium">Şarkı seçilmedi</p>
                       </div>
                     ) : lyricsData.loading ? (
                       <div className="py-24 flex justify-center">
-                        <Loader2 size={26} className="animate-spin text-[#a78bfa]" />
+                        <Loader2 size={26} className="animate-spin text-th-accent" />
                       </div>
                     ) : lyricsData.synced.length > 0 ? (
                       lyricsData.synced.map((line, i) => {
@@ -3243,11 +3709,11 @@ export default function HeliosApp() {
                         );
                       })
                     ) : lyricsData.plain ? (
-                      <div className="whitespace-pre-line text-lg leading-relaxed font-medium text-[#d4cfe3]">
+                      <div className="whitespace-pre-line text-lg leading-relaxed font-medium text-th-fg2">
                         {lyricsData.plain}
                       </div>
                     ) : (
-                      <div className="py-24 text-center text-[#8f88a6]">
+                      <div className="py-24 text-center text-th-muted2">
                         <p className="text-sm font-medium">
                           {lyricsData.error || "Söz bulunamadı"}
                         </p>
@@ -3261,6 +3727,8 @@ export default function HeliosApp() {
             {/* SADE ŞARKI LİSTESİ TABLOSU */}
             {activeView !== "playlists" &&
               activeView !== "lyrics" &&
+              activeView !== "themes" &&
+              activeView !== "genres" &&
               !(activeView === "home" && !hasSearched && visibleTrackList.length === 0) && (
               <section className="space-y-3">
                 <div className="flex items-baseline justify-between gap-4">
@@ -3284,14 +3752,43 @@ export default function HeliosApp() {
                         ? sectionTitle
                         : "Son Çalınanlar"}
                     </h2>
+                    {activeView === "home" && hasSearched && lastSearchQueryRef.current && (
+                      <div
+                        className="inline-flex items-center p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.06] text-[11px] font-medium"
+                        title="Arama kaynağı: Audius'ta bağımsız sanatçıların tam uzunlukta, ücretsiz şarkıları var"
+                      >
+                        {[
+                          ["youtube", "YouTube"],
+                          ["audius", "Audius"],
+                        ].map(([src, label]) => (
+                          <button
+                            key={src}
+                            type="button"
+                            onClick={() => {
+                              if (src === searchSource) return;
+                              setSearchSource(src);
+                              performSearch(lastSearchQueryRef.current, null, null, src);
+                            }}
+                            className={`px-2.5 h-6 rounded-md transition-colors ${
+                              searchSource === src
+                                ? "bg-th-accent/25 text-white"
+                                : "text-th-muted hover:text-white"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     {activeView === "home" && hasSearched && (
                       <button
                         type="button"
                         onClick={() => {
                           setSearchQuery("");
                           setHasSearched(false);
+                          lastSearchQueryRef.current = "";
                         }}
-                        className="text-xs text-[#9890ad] hover:text-white"
+                        className="text-xs text-th-muted hover:text-white"
                       >
                         ← Listelerime Dön
                       </button>
@@ -3299,7 +3796,7 @@ export default function HeliosApp() {
                   </div>
 
                   <div className="flex items-center gap-3">
-                    <span className="text-xs text-[#8f88a6]">
+                    <span className="text-xs text-th-muted2">
                       {visibleTrackList.length} parça
                     </span>
                     <button
@@ -3312,7 +3809,7 @@ export default function HeliosApp() {
                         );
                         playTrackAtIndex(visibleTrackList, rand);
                       }}
-                      className="text-xs font-medium text-[#9890ad] hover:text-white disabled:opacity-40 inline-flex items-center gap-1.5 transition-colors"
+                      className="text-xs font-medium text-th-muted hover:text-white disabled:opacity-40 inline-flex items-center gap-1.5 transition-colors"
                     >
                       <Shuffle size={12} />
                       <span>Karıştır</span>
@@ -3327,8 +3824,8 @@ export default function HeliosApp() {
                   <TrackSkeletonList count={8} />
                 ) : visibleTrackList.length === 0 ? (
                   <div className="py-16 text-center rounded-2xl border border-white/[0.05]">
-                    <Music2 size={32} className="mx-auto text-[#8f88a6] mb-2" />
-                    <p className="text-sm text-[#9890ad]">
+                    <Music2 size={32} className="mx-auto text-th-muted2 mb-2" />
+                    <p className="text-sm text-th-muted">
                       {playlistFilter.trim()
                         ? "Bu aramayla eşleşen şarkı yok"
                         : "Burada henüz şarkı yok"}
@@ -3358,7 +3855,7 @@ export default function HeliosApp() {
                           }}
                           className={`group flex items-center gap-3.5 px-3 py-2.5 rounded-xl cursor-pointer transition-colors ${
                             isCurrent
-                              ? "bg-[#a78bfa]/10"
+                              ? "bg-th-accent/10"
                               : "hover:bg-white/[0.04]"
                           }`}
                         >
@@ -3367,19 +3864,19 @@ export default function HeliosApp() {
                             {isCurrent && isTrackLoading ? (
                               <Loader2
                                 size={15}
-                                className="text-[#a78bfa] animate-spin"
+                                className="text-th-accent animate-spin"
                               />
                             ) : isCurrent && isPlaying ? (
                               <div className="flex items-end gap-0.5 h-3">
-                                <span className="w-0.5 h-full bg-[#a78bfa] eq-bar eq-bar-1" />
-                                <span className="w-0.5 h-full bg-[#a78bfa] eq-bar eq-bar-2" />
-                                <span className="w-0.5 h-full bg-[#a78bfa] eq-bar eq-bar-3" />
+                                <span className="w-0.5 h-full bg-th-accent eq-bar eq-bar-1" />
+                                <span className="w-0.5 h-full bg-th-accent eq-bar eq-bar-2" />
+                                <span className="w-0.5 h-full bg-th-accent eq-bar eq-bar-3" />
                               </div>
                             ) : (
                               <>
                                 <span
                                   className={`text-xs tabular-nums group-hover:hidden ${
-                                    isCurrent ? "text-[#a78bfa] font-semibold" : "text-[#8f88a6]"
+                                    isCurrent ? "text-th-accent font-semibold" : "text-th-muted2"
                                   }`}
                                 >
                                   {idx + 1}
@@ -3400,12 +3897,12 @@ export default function HeliosApp() {
                           <div className="flex-1 min-w-0">
                             <p
                               className={`text-[13.5px] font-semibold truncate ${
-                                isCurrent ? "text-[#ddd6fe]" : "text-[#f6f4fb]"
+                                isCurrent ? "text-th-accent-soft" : "text-th-fg"
                               }`}
                             >
                               {track.title}
                             </p>
-                            <div className="flex items-center flex-wrap gap-x-1.5 text-xs text-[#9890ad] truncate mt-0.5">
+                            <div className="flex items-center flex-wrap gap-x-1.5 text-xs text-th-muted truncate mt-0.5">
                               {splitArtists(track.artist).map(
                                 (art, aIdx, arr) => (
                                   <React.Fragment key={`${art}_${aIdx}`}>
@@ -3417,7 +3914,7 @@ export default function HeliosApp() {
                                       {art}
                                     </button>
                                     {aIdx < arr.length - 1 && (
-                                      <span className="text-[#8f88a6]">•</span>
+                                      <span className="text-th-muted2">•</span>
                                     )}
                                   </React.Fragment>
                                 )
@@ -3425,7 +3922,7 @@ export default function HeliosApp() {
                             </div>
                           </div>
 
-                          <div className="hidden md:block w-44 text-xs text-[#8f88a6] truncate">
+                          <div className="hidden md:block w-44 text-xs text-th-muted2 truncate">
                             {track.album}
                           </div>
 
@@ -3437,14 +3934,14 @@ export default function HeliosApp() {
                               onClick={(e) =>
                                 openSimilarRecommendations(track, e)
                               }
-                              className="hidden md:inline-flex p-1.5 rounded-md text-[#9890ad] hover:text-[#c4b5fd] hover:bg-white/[0.05]"
+                              className="hidden md:inline-flex p-1.5 rounded-md text-th-muted hover:text-th-accent-soft hover:bg-white/[0.05]"
                               title="Benzerlerini Öner (AI)"
                             >
                               <Sparkles size={14} />
                             </button>
                             <button
                               onClick={() => setTrackForPlaylistModal(track)}
-                              className="p-1.5 rounded-md text-[#9890ad] hover:text-white hover:bg-white/[0.05]"
+                              className="p-1.5 rounded-md text-th-muted hover:text-white hover:bg-white/[0.05]"
                               title="Listeye Ekle"
                             >
                               <ListPlus size={14} />
@@ -3453,8 +3950,8 @@ export default function HeliosApp() {
                               onClick={(e) => toggleLikeTrack(track, e)}
                               className={`p-1.5 rounded-md transition-colors ${
                                 liked
-                                  ? "text-[#a78bfa]"
-                                  : "text-[#9890ad] hover:text-white"
+                                  ? "text-th-accent"
+                                  : "text-th-muted hover:text-white"
                               }`}
                               title={liked ? "Beğeniden Çıkar" : "Beğen"}
                             >
@@ -3473,7 +3970,7 @@ export default function HeliosApp() {
                                       e
                                     )
                                   }
-                                  className="p-1.5 rounded-md text-[#9890ad] hover:text-rose-400"
+                                  className="p-1.5 rounded-md text-th-muted hover:text-rose-400"
                                   title="Listeden Kaldır"
                                 >
                                   <Trash2 size={14} />
@@ -3481,7 +3978,7 @@ export default function HeliosApp() {
                               )}
                           </div>
 
-                          <div className="hidden sm:block w-11 text-right text-xs text-[#8f88a6] tabular-nums">
+                          <div className="hidden sm:block w-11 text-right text-xs text-th-muted2 tabular-nums">
                             {track.duration || "0:00"}
                           </div>
                         </div>
@@ -3496,7 +3993,7 @@ export default function HeliosApp() {
       </div>
 
       {/* ===== MİNİMAL ALT OYNATICI ÇUBUĞU ===== */}
-      <footer className="relative z-20 h-[92px] px-7 bg-[#0c0914]/95 border-t border-white/[0.07] backdrop-blur-2xl hidden md:grid grid-cols-3 items-center gap-6 shrink-0">
+      <footer className="relative z-20 h-[92px] px-7 bg-th-bg/95 border-t border-white/[0.07] backdrop-blur-2xl hidden md:grid grid-cols-3 items-center gap-6 shrink-0">
         {/* Sol: Çalan Parça */}
         <div className="flex items-center gap-3.5 min-w-0">
           <TrackArtwork
@@ -3505,11 +4002,11 @@ export default function HeliosApp() {
             iconSize={20}
           />
           <div className="min-w-0 flex-1">
-            <p className="text-[13.5px] font-semibold text-[#f6f4fb] truncate">
+            <p className="text-[13.5px] font-semibold text-th-fg truncate">
               {currentTrack ? currentTrack.title : "Mihon"}
             </p>
             {currentTrack ? (
-              <div className="flex items-center gap-x-1.5 text-xs text-[#9890ad] truncate mt-0.5">
+              <div className="flex items-center gap-x-1.5 text-xs text-th-muted truncate mt-0.5">
                 {splitArtists(currentTrack.artist).map((art, aIdx, arr) => (
                   <React.Fragment key={`${art}_${aIdx}`}>
                     <button
@@ -3524,7 +4021,7 @@ export default function HeliosApp() {
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-[#8f88a6] truncate mt-0.5">
+              <p className="text-xs text-th-muted2 truncate mt-0.5">
                 Bir parça seçin
               </p>
             )}
@@ -3535,8 +4032,8 @@ export default function HeliosApp() {
                 onClick={(e) => toggleLikeTrack(currentTrack, e)}
                 className={`p-1.5 rounded-lg transition-colors ${
                   isTrackLiked(currentTrack.id)
-                    ? "text-[#a78bfa]"
-                    : "text-[#9890ad] hover:text-white"
+                    ? "text-th-accent"
+                    : "text-th-muted hover:text-white"
                 }`}
                 title="Beğen"
               >
@@ -3547,7 +4044,7 @@ export default function HeliosApp() {
               </button>
               <button
                 onClick={() => setTrackForPlaylistModal(currentTrack)}
-                className="p-1.5 rounded-lg text-[#9890ad] hover:text-white transition-colors"
+                className="p-1.5 rounded-lg text-th-muted hover:text-white transition-colors"
                 title="Listeye Ekle"
               >
                 <ListPlus size={16} />
@@ -3565,7 +4062,7 @@ export default function HeliosApp() {
                 showToast(!shuffle ? "Karıştırma açıldı" : "Karıştırma kapatıldı");
               }}
               className={`p-1 rounded-md transition-colors ${
-                shuffle ? "text-[#a78bfa]" : "text-[#9890ad] hover:text-white"
+                shuffle ? "text-th-accent" : "text-th-muted hover:text-white"
               }`}
               title="Karıştır"
             >
@@ -3574,7 +4071,7 @@ export default function HeliosApp() {
 
             <button
               onClick={handlePrev}
-              className="p-1 text-[#d4cfe3] hover:text-white transition-colors"
+              className="p-1 text-th-fg2 hover:text-white transition-colors"
               title="Önceki"
             >
               <SkipBack size={18} className="fill-current" />
@@ -3582,7 +4079,7 @@ export default function HeliosApp() {
 
             <button
               onClick={togglePlayPause}
-              className="w-12 h-12 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] text-[#120c1f] flex items-center justify-center hover:scale-105 active:scale-95 transition-all"
+              className="w-12 h-12 rounded-full bg-th-fg hover:bg-th-accent-pale text-th-surface flex items-center justify-center hover:scale-105 active:scale-95 transition-all"
               title="Oynat / Duraklat"
             >
               {isTrackLoading ? (
@@ -3596,7 +4093,7 @@ export default function HeliosApp() {
 
             <button
               onClick={() => handleNext(true)}
-              className="p-1 text-[#d4cfe3] hover:text-white transition-colors"
+              className="p-1 text-th-fg2 hover:text-white transition-colors"
               title="Sonraki"
             >
               <SkipForward size={18} className="fill-current" />
@@ -3614,8 +4111,8 @@ export default function HeliosApp() {
               }}
               className={`p-1 rounded-md transition-colors ${
                 repeatMode !== "off"
-                  ? "text-[#a78bfa]"
-                  : "text-[#9890ad] hover:text-white"
+                  ? "text-th-accent"
+                  : "text-th-muted hover:text-white"
               }`}
               title="Tekrarla"
             >
@@ -3624,7 +4121,7 @@ export default function HeliosApp() {
           </div>
 
           <div className="w-full max-w-lg flex items-center gap-2.5">
-            <span className="text-[11px] text-[#8f88a6] tabular-nums w-8 text-right">
+            <span className="text-[11px] text-th-muted2 tabular-nums w-8 text-right">
               {formatTime(displayedTime)}
             </span>
             <input
@@ -3654,7 +4151,7 @@ export default function HeliosApp() {
               style={{ "--progress": `${seekPercent}%` }}
               className="helios-slider flex-1"
             />
-            <span className="text-[11px] text-[#8f88a6] tabular-nums w-8">
+            <span className="text-[11px] text-th-muted2 tabular-nums w-8">
               {formatTime(effectiveDuration)}
             </span>
           </div>
@@ -3666,8 +4163,8 @@ export default function HeliosApp() {
             onClick={cyclePlaybackSpeed}
             className={`text-[11px] font-semibold px-2 py-1 rounded-md border transition-colors ${
               playbackRate !== 1
-                ? "border-[#a78bfa]/40 bg-[#a78bfa]/15 text-[#e9d5ff]"
-                : "border-white/[0.065] text-[#9890ad] hover:text-white"
+                ? "border-th-accent/40 bg-th-accent/15 text-th-accent-pale"
+                : "border-white/[0.065] text-th-muted hover:text-white"
             }`}
             title="Oynatma Hızı"
           >
@@ -3680,8 +4177,8 @@ export default function HeliosApp() {
             }
             className={`p-1.5 rounded-md transition-colors ${
               activeView === "lyrics"
-                ? "text-[#a78bfa]"
-                : "text-[#9890ad] hover:text-white"
+                ? "text-th-accent"
+                : "text-th-muted hover:text-white"
             }`}
             title="Şarkı Sözleri"
           >
@@ -3690,7 +4187,7 @@ export default function HeliosApp() {
 
           <button
             onClick={() => setIsMuted((m) => !m)}
-            className="p-1 text-[#9890ad] hover:text-white transition-colors"
+            className="p-1 text-th-muted hover:text-white transition-colors"
             title="Ses"
           >
             {isMuted || volume === 0 ? (
@@ -3723,7 +4220,7 @@ export default function HeliosApp() {
 
           <button
             onClick={() => handleToggleFullscreenMode(false)}
-            className="p-1.5 rounded-md text-[#9890ad] hover:text-white transition-colors"
+            className="p-1.5 rounded-md text-th-muted hover:text-white transition-colors"
             title="Tam Ekran Modu (F11)"
           >
             <Maximize2 size={15} />
@@ -3732,10 +4229,10 @@ export default function HeliosApp() {
       </footer>
 
       {/* ===== MOBİL: MİNİ OYNATICI + ALT SEKMELER ===== */}
-      <div className="md:hidden relative z-20 shrink-0 bg-[#09070f] border-t border-white/[0.06] pb-[env(safe-area-inset-bottom)]">
+      <div className="md:hidden relative z-20 shrink-0 bg-th-bg border-t border-white/[0.06] pb-[env(safe-area-inset-bottom)]">
         {currentTrack && (
           <div className="px-2.5 pt-2">
-            <div className="relative flex items-center gap-2 p-2 rounded-2xl bg-[#171224] overflow-hidden">
+            <div className="relative flex items-center gap-2 p-2 rounded-2xl bg-th-surface2 overflow-hidden">
               <button
                 type="button"
                 onClick={() => setIsFullscreenStage(true)}
@@ -3744,8 +4241,8 @@ export default function HeliosApp() {
               >
                 <TrackArtwork track={currentTrack} className="w-10 h-10 rounded-lg" iconSize={16} />
                 <span className="min-w-0 flex flex-col">
-                  <span className="text-sm font-semibold text-[#f6f4fb] truncate">{currentTrack.title}</span>
-                  <span className="text-xs text-[#a39cb8] truncate">{currentTrack.artist}</span>
+                  <span className="text-sm font-semibold text-th-fg truncate">{currentTrack.title}</span>
+                  <span className="text-xs text-th-muted truncate">{currentTrack.artist}</span>
                 </span>
               </button>
               <button
@@ -3753,7 +4250,7 @@ export default function HeliosApp() {
                 onClick={(e) => toggleLikeTrack(currentTrack, e)}
                 aria-label={isTrackLiked(currentTrack.id) ? "Beğeniden çıkar" : "Beğen"}
                 className={`w-11 h-11 flex items-center justify-center shrink-0 ${
-                  isTrackLiked(currentTrack.id) ? "text-[#a78bfa]" : "text-[#a39cb8]"
+                  isTrackLiked(currentTrack.id) ? "text-th-accent" : "text-th-muted"
                 }`}
               >
                 <Heart size={20} className={isTrackLiked(currentTrack.id) ? "fill-current" : ""} />
@@ -3762,7 +4259,7 @@ export default function HeliosApp() {
                 type="button"
                 onClick={togglePlayPause}
                 aria-label={isPlaying ? "Duraklat" : "Çal"}
-                className="w-11 h-11 rounded-full bg-[#f6f4fb] text-[#120c1f] flex items-center justify-center shrink-0"
+                className="w-11 h-11 rounded-full bg-th-fg text-th-surface flex items-center justify-center shrink-0"
               >
                 {isTrackLoading ? (
                   <Loader2 size={18} className="animate-spin" />
@@ -3773,17 +4270,19 @@ export default function HeliosApp() {
                 )}
               </button>
               <div className="absolute left-3 right-3 bottom-0 h-0.5 bg-white/10" aria-hidden="true">
-                <div className="h-full bg-[#a78bfa]" style={{ width: `${seekPercent}%` }} />
+                <div className="h-full bg-th-accent" style={{ width: `${seekPercent}%` }} />
               </div>
             </div>
           </div>
         )}
 
-        <nav aria-label="Sekmeler" className="grid grid-cols-3 px-2 pt-1 pb-1.5">
+        <nav aria-label="Sekmeler" className="grid grid-cols-4 px-2 pt-1 pb-1.5">
           {(() => {
-            const libraryViews = ["playlists", "playlist-detail", "liked", "recent"];
+            const libraryViews = ["playlists", "playlist-detail", "liked", "recent", "themes"];
             const activeTab = libraryViews.includes(activeView)
               ? "library"
+              : activeView === "genres"
+              ? "genres"
               : activeView === "home" && hasSearched
               ? "search"
               : activeView === "home"
@@ -3813,6 +4312,15 @@ export default function HeliosApp() {
                 },
               },
               {
+                id: "genres",
+                label: "Türler",
+                icon: Globe,
+                onClick: () => {
+                  setActiveView("genres");
+                  mainScrollRef.current?.scrollTo({ top: 0 });
+                },
+              },
+              {
                 id: "library",
                 label: "Kitaplık",
                 icon: ListMusic,
@@ -3828,7 +4336,7 @@ export default function HeliosApp() {
                   onClick={onClick}
                   aria-current={on ? "page" : undefined}
                   className={`flex flex-col items-center justify-center gap-1 min-h-[52px] text-[11px] ${
-                    on ? "text-[#f6f4fb] font-semibold" : "text-[#a39cb8] font-medium"
+                    on ? "text-th-fg font-semibold" : "text-th-muted font-medium"
                   }`}
                 >
                   <Icon size={22} strokeWidth={on ? 2.4 : 2} />
@@ -3842,7 +4350,7 @@ export default function HeliosApp() {
 
       {/* ===== SADE TAM EKRAN SAHNE MODU (F11 / Tam Ekran) ===== */}
       {isFullscreenStage && (
-        <div className="fixed inset-0 z-40 bg-[#09070f] flex flex-col justify-between px-5 md:px-14 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(2.75rem,calc(env(safe-area-inset-bottom)+1.5rem))] md:py-9 overflow-hidden select-none">
+        <div className="fixed inset-0 z-40 bg-th-bg flex flex-col justify-between px-5 md:px-14 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(2.75rem,calc(env(safe-area-inset-bottom)+1.5rem))] md:py-9 overflow-hidden select-none">
           {currentTrack && (
             <BlurredCoverBackdrop
               track={currentTrack}
@@ -3855,7 +4363,7 @@ export default function HeliosApp() {
             className="relative z-10 flex items-center justify-between"
           >
             <div className="flex items-center gap-2.5">
-              <div className="w-[30px] h-[30px] rounded-[9px] bg-[#a78bfa] flex items-center justify-center text-[#120c1f]">
+              <div className="w-[30px] h-[30px] rounded-[9px] bg-th-accent flex items-center justify-center text-th-surface">
                 <AudioLines size={16} strokeWidth={2.6} />
               </div>
               <span className="font-display text-xl font-bold tracking-tight text-white">
@@ -3867,7 +4375,7 @@ export default function HeliosApp() {
               type="button"
               onClick={() => handleToggleFullscreenMode(isMobileLayout)}
               aria-label="Tam ekrandan çık"
-              className="h-11 md:h-8 px-3.5 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-[#d4cfe3] hover:text-white inline-flex items-center gap-1.5 transition-colors"
+              className="h-11 md:h-8 px-3.5 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-th-fg2 hover:text-white inline-flex items-center gap-1.5 transition-colors"
             >
               <ChevronDown size={18} className="md:hidden" />
               <Minimize2 size={13} className="hidden md:block" />
@@ -3877,7 +4385,7 @@ export default function HeliosApp() {
 
           <div className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 md:gap-12 content-center lg:items-center max-w-6xl w-full mx-auto min-h-0 my-4 md:my-6">
             <div className="lg:col-span-5 flex flex-col items-center lg:items-start">
-              <div className="w-[min(78vw,20rem)] h-[min(78vw,20rem)] sm:w-80 sm:h-80 rounded-[22px] overflow-hidden border border-white/10 shadow-2xl bg-[#110d1b]">
+              <div className="w-[min(78vw,20rem)] h-[min(78vw,20rem)] sm:w-80 sm:h-80 rounded-[22px] overflow-hidden border border-white/10 shadow-2xl bg-th-surface">
                 <TrackArtwork
                   track={currentTrack}
                   className="w-full h-full rounded-none border-0"
@@ -3889,7 +4397,7 @@ export default function HeliosApp() {
                   <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white truncate">
                     {currentTrack ? currentTrack.title : "Mihon"}
                   </h1>
-                  <p className="text-sm text-[#9890ad] mt-1 truncate">
+                  <p className="text-sm text-th-muted mt-1 truncate">
                     {currentTrack ? currentTrack.artist : "Bir parça seçin"}
                   </p>
                 </div>
@@ -3900,8 +4408,8 @@ export default function HeliosApp() {
                     aria-label="Beğen"
                     className={`shrink-0 w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
                       isTrackLiked(currentTrack.id)
-                        ? "text-[#a78bfa]"
-                        : "text-[#9890ad] hover:text-white"
+                        ? "text-th-accent"
+                        : "text-th-muted hover:text-white"
                     }`}
                   >
                     <Heart
@@ -3918,9 +4426,9 @@ export default function HeliosApp() {
               className="relative lg:col-span-7 max-h-[24vh] md:max-h-[55vh] overflow-y-auto no-scrollbar space-y-4 md:space-y-5 pr-3 py-[8vh] md:py-0 [mask-image:linear-gradient(to_bottom,transparent,black_22%,black_78%,transparent)] md:[mask-image:none]"
             >
               {!currentTrack ? (
-                <p className="text-base text-[#8f88a6]">Şarkı seçilmedi</p>
+                <p className="text-base text-th-muted2">Şarkı seçilmedi</p>
               ) : lyricsData.loading ? (
-                <Loader2 size={28} className="animate-spin text-[#a78bfa]" />
+                <Loader2 size={28} className="animate-spin text-th-accent" />
               ) : lyricsData.synced.length > 0 ? (
                 lyricsData.synced.map((line, i) => {
                   const isActive = i === activeLyricIndex;
@@ -3946,7 +4454,7 @@ export default function HeliosApp() {
                   {lyricsData.plain}
                 </div>
               ) : (
-                <p className="text-base text-[#8f88a6]">
+                <p className="text-base text-th-muted2">
                   {lyricsData.error || "Söz bulunamadı"}
                 </p>
               )}
@@ -3955,7 +4463,7 @@ export default function HeliosApp() {
 
           <div className="relative z-10 max-w-2xl w-full mx-auto space-y-4 md:space-y-3">
             <div className="flex items-center gap-3">
-              <span className="text-xs text-[#9890ad] tabular-nums w-9 text-right">
+              <span className="text-xs text-th-muted tabular-nums w-9 text-right">
                 {formatTime(displayedTime)}
               </span>
               <input
@@ -3969,7 +4477,7 @@ export default function HeliosApp() {
                 style={{ "--progress": `${seekPercent}%` }}
                 className="helios-slider flex-1"
               />
-              <span className="text-xs text-[#9890ad] tabular-nums w-9">
+              <span className="text-xs text-th-muted tabular-nums w-9">
                 {formatTime(effectiveDuration)}
               </span>
             </div>
@@ -3982,7 +4490,7 @@ export default function HeliosApp() {
                 }}
                 aria-label="Karıştır"
                 className={`w-11 h-11 flex items-center justify-center rounded-full transition-colors ${
-                  shuffle ? "text-[#a78bfa]" : "text-[#9890ad] hover:text-white"
+                  shuffle ? "text-th-accent" : "text-th-muted hover:text-white"
                 }`}
               >
                 <Shuffle size={20} />
@@ -3990,13 +4498,13 @@ export default function HeliosApp() {
               <button
                 onClick={handlePrev}
                 aria-label="Önceki"
-                className="w-12 h-12 flex items-center justify-center text-[#d4cfe3] hover:text-white transition-colors"
+                className="w-12 h-12 flex items-center justify-center text-th-fg2 hover:text-white transition-colors"
               >
                 <SkipBack size={24} className="fill-current" />
               </button>
               <button
                 onClick={togglePlayPause}
-                className="w-16 h-16 md:w-12 md:h-12 rounded-full bg-[#f6f4fb] hover:bg-[#e9d5ff] text-[#09070f] flex items-center justify-center transition-transform hover:scale-105"
+                className="w-16 h-16 md:w-12 md:h-12 rounded-full bg-th-fg hover:bg-th-accent-pale text-th-bg flex items-center justify-center transition-transform hover:scale-105"
               >
                 {isTrackLoading ? (
                   <Loader2 size={22} className="animate-spin" />
@@ -4009,7 +4517,7 @@ export default function HeliosApp() {
               <button
                 onClick={() => handleNext(true)}
                 aria-label="Sonraki"
-                className="w-12 h-12 flex items-center justify-center text-[#d4cfe3] hover:text-white transition-colors"
+                className="w-12 h-12 flex items-center justify-center text-th-fg2 hover:text-white transition-colors"
               >
                 <SkipForward size={24} className="fill-current" />
               </button>
@@ -4021,7 +4529,7 @@ export default function HeliosApp() {
                 }
                 aria-label="Tekrarla"
                 className={`w-11 h-11 flex items-center justify-center rounded-full transition-colors ${
-                  repeatMode !== "off" ? "text-[#a78bfa]" : "text-[#9890ad] hover:text-white"
+                  repeatMode !== "off" ? "text-th-accent" : "text-th-muted hover:text-white"
                 }`}
               >
                 {repeatMode === "one" ? <Repeat1 size={20} /> : <Repeat size={20} />}
@@ -4039,17 +4547,17 @@ export default function HeliosApp() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-[#110d1b] border border-white/15 p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md rounded-2xl bg-th-surface border border-white/15 p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
-                <Download size={18} className="text-[#a78bfa]" />
+                <Download size={18} className="text-th-accent" />
                 <span>Yeni sürüm: v{updateInfo.latest_version}</span>
               </h3>
               {!isInstallingUpdate && (
                 <button
                   onClick={dismissUpdate}
-                  className="p-1 rounded-lg text-[#9890ad] hover:text-white"
+                  className="p-1 rounded-lg text-th-muted hover:text-white"
                   title="Kapat"
                 >
                   <X size={18} />
@@ -4057,12 +4565,12 @@ export default function HeliosApp() {
               )}
             </div>
 
-            <p className="text-xs text-[#9890ad]">
+            <p className="text-xs text-th-muted">
               Şu an kullandığın sürüm: v{updateInfo.current_version}
             </p>
 
             {updateInfo.notes && (
-              <div className="max-h-48 overflow-y-auto rounded-xl bg-white/[0.04] border border-white/10 p-3 text-xs text-[#c9c3d9] leading-relaxed whitespace-pre-wrap select-text">
+              <div className="max-h-48 overflow-y-auto rounded-xl bg-white/[0.04] border border-white/10 p-3 text-xs text-th-fg2 leading-relaxed whitespace-pre-wrap select-text">
                 {updateInfo.notes}
               </div>
             )}
@@ -4071,7 +4579,7 @@ export default function HeliosApp() {
               <div className="space-y-1.5">
                 <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
                   <div
-                    className="h-full bg-[#a78bfa] transition-[width] duration-200"
+                    className="h-full bg-th-accent transition-[width] duration-200"
                     style={{
                       width: updateProgress.total
                         ? `${Math.min(100, (updateProgress.downloaded / updateProgress.total) * 100)}%`
@@ -4079,7 +4587,7 @@ export default function HeliosApp() {
                     }}
                   />
                 </div>
-                <p className="text-[11px] text-[#9890ad]">
+                <p className="text-[11px] text-th-muted">
                   {formatBytes(updateProgress.downloaded)}
                   {updateProgress.total ? ` / ${formatBytes(updateProgress.total)}` : ""} indirildi
                 </p>
@@ -4095,7 +4603,7 @@ export default function HeliosApp() {
                 type="button"
                 onClick={startUpdateInstall}
                 disabled={isInstallingUpdate}
-                className="w-full py-2.5 px-4 rounded-xl bg-[#a78bfa] hover:bg-[#c4b5fd] disabled:opacity-70 text-xs font-bold text-[#120c1f] transition-colors inline-flex items-center justify-center gap-2"
+                className="w-full py-2.5 px-4 rounded-xl bg-th-accent hover:bg-th-accent-soft disabled:opacity-70 text-xs font-bold text-th-surface transition-colors inline-flex items-center justify-center gap-2"
               >
                 {isInstallingUpdate ? (
                   <>
@@ -4125,7 +4633,7 @@ export default function HeliosApp() {
                 <button
                   type="button"
                   onClick={dismissUpdate}
-                  className="w-full py-2 rounded-xl text-xs font-medium text-[#9890ad] hover:text-white"
+                  className="w-full py-2 rounded-xl text-xs font-medium text-th-muted hover:text-white"
                 >
                   Sonra
                 </button>
@@ -4143,7 +4651,7 @@ export default function HeliosApp() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-[#110d1b] border border-white/15 p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md rounded-2xl bg-th-surface border border-white/15 p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
@@ -4152,13 +4660,13 @@ export default function HeliosApp() {
               </h3>
               <button
                 onClick={() => setIsResetModalOpen(false)}
-                className="p-1 rounded-lg text-[#9890ad] hover:text-white"
+                className="p-1 rounded-lg text-th-muted hover:text-white"
               >
                 <X size={18} />
               </button>
             </div>
 
-            <p className="text-xs text-[#9890ad] leading-relaxed">
+            <p className="text-xs text-th-muted leading-relaxed">
               Sadece indirilen şarkı önbelleğini (
               <strong className="text-white">{formatBytes(cacheStats.bytes)}</strong>)
               temizleyebilir veya tüm çalma listelerini, beğenilenleri ve geçmişi
@@ -4170,7 +4678,7 @@ export default function HeliosApp() {
                 type="button"
                 onClick={async () => {
                   try {
-                    await tauriInvoke("clear_cache");
+                    await tauriInvoke("clear_cache", { keepId: currentTrack?.id || null });
                     refreshCacheInfo();
                     setIsResetModalOpen(false);
                     showToast("Ses önbelleği temizlendi");
@@ -4202,7 +4710,7 @@ export default function HeliosApp() {
               <button
                 type="button"
                 onClick={() => setIsResetModalOpen(false)}
-                className="w-full py-3 md:py-2 rounded-xl text-sm md:text-xs font-medium text-[#9890ad] hover:text-white"
+                className="w-full py-3 md:py-2 rounded-xl text-sm md:text-xs font-medium text-th-muted hover:text-white"
               >
                 Vazgeç
               </button>
@@ -4219,11 +4727,11 @@ export default function HeliosApp() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-[#110d1b] border border-white/15 p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md rounded-2xl bg-th-surface border border-white/15 p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-extrabold text-white flex items-center gap-2">
-                <FolderPlus size={20} className="text-[#a78bfa]" />
+                <FolderPlus size={20} className="text-th-accent" />
                 <span>Yeni Çalma Listesi</span>
               </h3>
               <button
@@ -4260,7 +4768,7 @@ export default function HeliosApp() {
                 value={newPlaylistName}
                 onChange={(e) => setNewPlaylistName(e.target.value)}
                 placeholder="Örn: Gece Sürüşü, Spor, Kodlama..."
-                className="w-full px-4 py-3 rounded-xl bg-black/50 border border-white/15 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#a78bfa]"
+                className="w-full px-4 py-3 rounded-xl bg-black/50 border border-white/15 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-th-accent"
               />
               <div className="flex justify-end gap-2">
                 <button
@@ -4272,7 +4780,7 @@ export default function HeliosApp() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl text-xs font-bold bg-[#a78bfa] hover:bg-[#c4b5fd] text-white shadow-lg shadow-orange-500/25"
+                  className="px-5 py-2 rounded-xl text-xs font-bold bg-th-accent hover:bg-th-accent-soft text-white shadow-lg shadow-orange-500/25"
                 >
                   Oluştur
                 </button>
@@ -4290,11 +4798,11 @@ export default function HeliosApp() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-[#110d1b] border border-white/15 p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md rounded-2xl bg-th-surface border border-white/15 p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-white flex items-center gap-2">
-                <ListPlus size={19} className="text-[#a78bfa]" />
+                <ListPlus size={19} className="text-th-accent" />
                 <span>Çalma Listesine Ekle</span>
               </h3>
               <button
@@ -4349,7 +4857,7 @@ export default function HeliosApp() {
                           <Check size={14} /> Eklendi
                         </span>
                       ) : (
-                        <Plus size={16} className="text-[#a78bfa]" />
+                        <Plus size={16} className="text-th-accent" />
                       )}
                     </button>
                   );
@@ -4363,7 +4871,7 @@ export default function HeliosApp() {
                 setNewPlaylistName("");
                 setIsCreateModalOpen(true);
               }}
-              className="w-full py-2.5 rounded-xl bg-[#a78bfa] hover:bg-[#c4b5fd] text-white text-xs font-bold flex items-center justify-center gap-2 shadow-lg shadow-orange-500/20"
+              className="w-full py-2.5 rounded-xl bg-th-accent hover:bg-th-accent-soft text-white text-xs font-bold flex items-center justify-center gap-2 shadow-lg shadow-orange-500/20"
             >
               <Plus size={15} />
               <span>Yeni Liste Oluştur ve Ekle</span>
@@ -4380,7 +4888,7 @@ export default function HeliosApp() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl bg-[#110d1b] border border-[#1DB954]/30 p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md rounded-2xl bg-th-surface border border-[#1DB954]/30 p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-extrabold text-white flex items-center gap-2">
@@ -4452,10 +4960,10 @@ export default function HeliosApp() {
           className={`fixed bottom-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full text-xs font-bold shadow-2xl flex items-center gap-2 border ${
             toastMessage.isError
               ? "bg-rose-600 text-white border-rose-400"
-              : "bg-[#110d1b]/95 text-white border-white/15 backdrop-blur-xl"
+              : "bg-th-surface/95 text-white border-white/15 backdrop-blur-xl"
           }`}
         >
-          <Sparkles size={14} className="text-[#a78bfa]" />
+          <Sparkles size={14} className="text-th-accent" />
           <span>{toastMessage.text}</span>
         </div>
       )}
@@ -4467,9 +4975,11 @@ export default function HeliosApp() {
         onPlay={() => {
           applyAudioSettings();
           setIsPlaying(true);
+          tauriInvoke("set_media_playback_status", { isPlaying: true }).catch(() => {});
         }}
         onPause={() => {
           setIsPlaying(false);
+          tauriInvoke("set_media_playback_status", { isPlaying: false }).catch(() => {});
           persistPlaybackState(audioRef.current?.currentTime || currentTime);
           tauriInvoke("clear_discord_presence").catch(() => {});
         }}
@@ -4496,7 +5006,7 @@ export default function HeliosApp() {
           if (!isSeeking) setCurrentTime(t);
           if (Math.abs(t - lastSavedPosRef.current) >= 4) {
             lastSavedPosRef.current = t;
-            persistPlaybackState(t);
+            persistPlaybackState(t, Date.now() - lastDiskSaveRef.current >= 30000);
           }
         }}
         onEnded={async () => {

@@ -399,6 +399,14 @@ pub async fn ensure_audio(cache_dir: &Path, id: &str) -> Result<PathBuf, String>
     if let Some(p) = find_cached(cache_dir, id) {
         return Ok(p);
     }
+    if crate::audius::is_audius_id(id) {
+        tokio::fs::create_dir_all(cache_dir)
+            .await
+            .map_err(|e| format!("Önbellek klasörü oluşturulamadı: {e}"))?;
+        let path = crate::audius::download(cache_dir, id).await?;
+        enforce_cache_limit(cache_dir, Some(id));
+        return Ok(path);
+    }
     download_audio_inner(cache_dir, id).await
 }
 
@@ -761,4 +769,31 @@ pub fn cache_stats(dir: &Path) -> (u64, usize) {
                 .fold((0, 0), |(size, n), m| (size + m.len(), n + 1))
         })
         .unwrap_or((0, 0))
+}
+
+/// Önbelleği temizler ama çalan şarkıya (`keep_id`) ve o an inen şarkılara dokunmaz.
+/// Eskiden klasör komple siliniyordu: çalan dosya silinince şarkı yarıda kesilip atlıyordu,
+/// inmekte olan dosyalar da bozuluyordu. Silinemeyen (kilitli) dosyalar sessizce atlanır.
+pub fn clear_cache_except(dir: &Path, keep_id: Option<&str>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut keep: HashSet<String> = inflight_set()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if let Some(id) = keep_id.filter(|id| !id.is_empty()) {
+        keep.insert(id.to_string());
+    }
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue; // `.tmp` gibi alt klasörler: inen dosyalar orada
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if keep.contains(stem) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

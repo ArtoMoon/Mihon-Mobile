@@ -4,6 +4,17 @@
 
 :root {
   color-scheme: dark;
+  /* Varsayılan tema (Gece Moru) — RGB kanalları; app/themes.js değiştirir */
+  --th-accent: 167 139 250;
+  --th-accent-soft: 196 181 253;
+  --th-accent-pale: 233 213 255;
+  --th-fg: 246 244 251;
+  --th-fg2: 212 207 227;
+  --th-muted: 152 144 173;
+  --th-muted2: 143 136 166;
+  --th-bg: 9 7 15;
+  --th-surface: 17 13 27;
+  --th-surface2: 24 17 43;
 }
 
 * {
@@ -24,15 +35,15 @@
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(167, 139, 250, 0.35);
+  background: rgb(var(--th-accent) / 0.35);
 }
 
 html,
 body {
   height: 100%;
   overflow: hidden;
-  background-color: #09070f;
-  color: #f6f4fb;
+  background-color: rgb(var(--th-bg));
+  color: rgb(var(--th-fg));
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
@@ -76,8 +87,8 @@ input[type="range"].helios-slider::-webkit-slider-runnable-track {
   border-radius: 9999px;
   background: linear-gradient(
     to right,
-    #a78bfa 0%,
-    #a78bfa var(--progress, 0%),
+    rgb(var(--th-accent)) 0%,
+    rgb(var(--th-accent)) var(--progress, 0%),
     rgba(255, 255, 255, 0.12) var(--progress, 0%)
   );
   transition: height 0.15s ease;

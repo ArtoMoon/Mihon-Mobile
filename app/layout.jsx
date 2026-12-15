@@ -1,5 +1,6 @@
 import { Inter, Space_Grotesk } from "next/font/google";
 import "./globals.css";
+import { THEME_BOOT_SCRIPT } from "./themes";
 
 const inter = Inter({
   subsets: ["latin", "latin-ext"],
@@ -29,8 +30,12 @@ export const metadata = {
 
 export default function RootLayout({ children }) {
   return (
-    <html lang="tr" className={`dark ${inter.variable} ${spaceGrotesk.variable}`}>
-      <body className="font-sans bg-[#09070f] text-[#f6f4fb] antialiased selection:bg-[#a78bfa]/30 selection:text-white">
+    <html lang="tr" suppressHydrationWarning className={`dark ${inter.variable} ${spaceGrotesk.variable}`}>
+      <head>
+        {/* Kayıtlı temayı ilk boyamadan önce uygula (renk sıçraması olmasın) */}
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
+      </head>
+      <body className="font-sans bg-th-bg text-th-fg antialiased selection:bg-th-accent/30 selection:text-white">
         {children}
       </body>
     </html>
