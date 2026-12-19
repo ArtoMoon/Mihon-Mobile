@@ -422,19 +422,21 @@ function PlaybackTarget({ sync, role, theme, transfer }) {
             type="button"
             disabled={!transfer.hasLocalTrack}
             onClick={() => transfer.toPeer()}
+            title={`Bu cihazda çalanı ${peer === "PC" ? "PC'ye" : "telefona"} aktar`}
             className="h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.09] text-[12px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35"
           >
             <ArrowLeftRight size={13} />
-            Çalanı {peer === "PC" ? "PC'ye" : "telefona"} aktar
+            {peer === "PC" ? "PC'ye aktar" : "Telefona aktar"}
           </button>
           <button
             type="button"
             disabled={!sync.peerState?.track}
             onClick={() => transfer.here()}
+            title={`${peer === "PC" ? "PC'de" : "Telefonda"} çalanı bu cihaza al`}
             className="h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.09] text-[12px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35"
           >
             <ArrowLeftRight size={13} />
-            {peer === "PC" ? "PC'dekini" : "Telefondakini"} buraya al
+            Buraya al
           </button>
         </div>
       )}
@@ -463,9 +465,11 @@ export function RemoteBar({ sync, role, theme, transfer, className = "" }) {
   const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
   const PeerIcon = role === "pc" ? Smartphone : Monitor;
 
+  // Dış kutu konumu belirler (PC'de alt çubuğun üstünde yüzer); iç kutu şeridin kendisi.
   return (
+    <div className={className}>
     <div
-      className={`relative flex items-center gap-2 p-2 rounded-2xl border border-white/[0.08] ${theme.panelBg} overflow-hidden text-white ${className}`}
+      className={`relative flex items-center gap-2 p-2 rounded-2xl border border-white/[0.08] ${theme.panelBg} overflow-hidden text-white`}
     >
       {coverOf(t) ? (
         <img src={coverOf(t)} alt="" className="w-10 h-10 rounded-lg object-cover bg-white/5 shrink-0" />
@@ -517,6 +521,7 @@ export function RemoteBar({ sync, role, theme, transfer, className = "" }) {
       <div className="absolute left-3 right-3 bottom-0 h-0.5 bg-white/10" aria-hidden="true">
         <div className={`h-full ${theme.accentBg}`} style={{ width: `${pct}%` }} />
       </div>
+    </div>
     </div>
   );
 }
