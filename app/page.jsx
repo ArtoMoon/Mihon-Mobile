@@ -57,6 +57,14 @@ import {
   PanelLeft,
   PanelTop,
 } from "lucide-react";
+import { useMihonSync } from "./sync/useMihonSync";
+import { DevicesButton, BothPlayingBanner } from "./sync/DevicesPanel";
+
+const SYNC_THEME = {
+  accentText: "text-th-accent",
+  accentBg: "bg-th-accent",
+  panelBg: "bg-th-surface2",
+};
 import { GENRE_REGIONS, ALL_GENRES } from "./genres";
 import {
   THEMES,
@@ -666,6 +674,7 @@ export default function HeliosApp() {
   }, [toastMessage]);
 
   const libraryLoadedRef = useRef(false);
+  const [libraryReady, setLibraryReady] = useState(false);
   const lastSavedPosRef = useRef(0);
   const lastDiskSaveRef = useRef(0);
   const searchTokenRef = useRef(0);
@@ -771,6 +780,7 @@ export default function HeliosApp() {
         /* ignore */
       } finally {
         libraryLoadedRef.current = true;
+        setLibraryReady(true);
       }
     })();
   }, []);
@@ -1835,6 +1845,42 @@ export default function HeliosApp() {
     [handleNext, handlePrev, togglePlayPause]
   );
 
+  // PC'den gelen uzaktan komutlar (çal / durdur / sonraki / önceki)
+  const handleRemoteCommand = useCallback(
+    (action) => {
+      const audio = audioRef.current;
+      const playingNow = Boolean(audio && audio.src && !audio.paused);
+      if (action === "pause") {
+        if (playingNow) audio.pause();
+      } else if (action === "play") {
+        if (!playingNow) togglePlayPause();
+      } else if (action === "toggle") {
+        togglePlayPause();
+      } else if (action === "next") {
+        handleNext(true);
+      } else if (action === "prev") {
+        handlePrev();
+      }
+    },
+    [togglePlayPause, handleNext, handlePrev]
+  );
+
+  const deviceSync = useMihonSync({
+    role: "phone",
+    deviceName: "Telefon",
+    currentTrack,
+    isPlaying,
+    getProgress: () => ({
+      position: audioRef.current?.currentTime || currentTime || 0,
+      duration: duration || audioRef.current?.duration || 0,
+    }),
+    onCommand: handleRemoteCommand,
+    playlists: customPlaylists,
+    setPlaylists: saveCustomPlaylists,
+    libraryReady,
+    notify: showToast,
+  });
+
   useEffect(() => {
     if (typeof window !== "undefined") {
       window.__mihonMediaKey = triggerMediaAction;
@@ -2864,7 +2910,12 @@ export default function HeliosApp() {
               )}
             </form>
 
+            <div className="md:hidden shrink-0 -mr-1.5">
+              <DevicesButton sync={deviceSync} role="phone" theme={SYNC_THEME} placement="sheet" />
+            </div>
+
             <div className="hidden md:flex items-center gap-2">
+              <DevicesButton sync={deviceSync} role="phone" theme={SYNC_THEME} placement="down" />
               <button
                 type="button"
                 onClick={() =>
@@ -4231,6 +4282,16 @@ export default function HeliosApp() {
 
       {/* ===== MOBİL: MİNİ OYNATICI + ALT SEKMELER ===== */}
       <div className="md:hidden relative z-20 shrink-0 bg-th-bg border-t border-white/[0.06] pb-[env(safe-area-inset-bottom)]">
+        {deviceSync.bothPlaying && (
+          <div className="px-2.5 pt-2">
+            <BothPlayingBanner
+              sync={deviceSync}
+              role="phone"
+              theme={SYNC_THEME}
+              onPauseHere={() => audioRef.current?.pause()}
+            />
+          </div>
+        )}
         {currentTrack && (
           <div className="px-2.5 pt-2">
             <div className="relative flex items-center gap-2 p-2 rounded-2xl bg-th-surface2 overflow-hidden">
