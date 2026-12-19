@@ -17,7 +17,12 @@ import {
   Search,
   X,
   Loader2,
+  Globe,
+  Copy,
+  ArrowLeftRight,
+  Volume2,
 } from "lucide-react";
+import { formatCode } from "./cloud";
 
 function coverOf(track) {
   if (!track) return "";
@@ -26,6 +31,13 @@ function coverOf(track) {
     return `https://i.ytimg.com/vi/${track.id}/mqdefault.jpg`;
   }
   return "";
+}
+
+/** "PC" → "PC'de", "Telefon" → "Telefonda", "GAMING-PC" → "GAMING-PC'de". */
+function loc(name) {
+  if (!name) return "";
+  if (/telefon$/i.test(name)) return `${name}da`;
+  return `${name}'de`;
 }
 
 function fmt(sec) {
@@ -54,7 +66,7 @@ function peerPosition(st) {
   return st.duration ? Math.min(est, st.duration) : est;
 }
 
-export function DevicesButton({ sync, role, theme, placement = "up" }) {
+export function DevicesButton({ sync, role, theme, placement = "up", transfer }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   const peerPlaying = sync.peerOnline && sync.peerState?.playing;
@@ -117,7 +129,7 @@ export function DevicesButton({ sync, role, theme, placement = "up" }) {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
-              <PanelBody sync={sync} role={role} theme={theme} onClose={() => setOpen(false)} />
+              <PanelBody sync={sync} role={role} theme={theme} transfer={transfer} onClose={() => setOpen(false)} />
             </div>
           </div>,
           document.body
@@ -128,14 +140,14 @@ export function DevicesButton({ sync, role, theme, placement = "up" }) {
               placement === "up" ? "bottom-full mb-3" : "top-full mt-2"
             } z-50 w-[330px] rounded-2xl ${theme.panelBg} border border-white/[0.08] shadow-2xl shadow-black/60 p-4`}
           >
-            <PanelBody sync={sync} role={role} theme={theme} onClose={() => setOpen(false)} />
+            <PanelBody sync={sync} role={role} theme={theme} transfer={transfer} onClose={() => setOpen(false)} />
           </div>
         ))}
     </div>
   );
 }
 
-function PanelBody({ sync, role, theme, onClose }) {
+function PanelBody({ sync, role, theme, transfer, onClose }) {
   const PeerIcon = role === "pc" ? Smartphone : Monitor;
   const peerLabel = role === "pc" ? "Telefon" : "PC";
   const st = sync.peerState;
@@ -205,7 +217,11 @@ function PanelBody({ sync, role, theme, onClose }) {
                   sync.peerOnline ? "text-emerald-400" : "text-white/40"
                 }`}
               >
-                {sync.peerOnline ? "Bağlı" : "Bağlı değil"}
+                {sync.peerOnline
+                  ? sync.via === "cloud"
+                    ? "Bağlı · internet"
+                    : "Bağlı · aynı ağ"
+                  : "Bağlı değil"}
               </span>
             </div>
 
@@ -226,7 +242,7 @@ function PanelBody({ sync, role, theme, onClose }) {
                       <p className="text-[13px] font-semibold truncate">{track.title}</p>
                       <p className="text-[12px] text-white/50 truncate">{track.artist}</p>
                       <p className={`text-[11px] mt-0.5 ${st.playing ? theme.accentText : "text-white/40"}`}>
-                        {st.playing ? `${peerLabel}'da çalıyor` : "Duraklatıldı"}
+                        {st.playing ? `${loc(peerLabel)} çalıyor` : "Duraklatıldı"}
                       </p>
                     </div>
                   </div>
@@ -241,7 +257,7 @@ function PanelBody({ sync, role, theme, onClose }) {
                     <button
                       type="button"
                       onClick={() => sync.sendCommand("prev")}
-                      aria-label={`${peerLabel}'da önceki şarkı`}
+                      aria-label={`${loc(peerLabel)} önceki şarkı`}
                       className="w-10 h-10 flex items-center justify-center rounded-full text-white/70 hover:text-white active:bg-white/10"
                     >
                       <SkipBack size={18} className="fill-current" />
@@ -249,7 +265,7 @@ function PanelBody({ sync, role, theme, onClose }) {
                     <button
                       type="button"
                       onClick={() => sync.sendCommand(st.playing ? "pause" : "play")}
-                      aria-label={st.playing ? `${peerLabel}'da durdur` : `${peerLabel}'da çal`}
+                      aria-label={st.playing ? `${loc(peerLabel)} durdur` : `${loc(peerLabel)} çal`}
                       className="w-11 h-11 flex items-center justify-center rounded-full bg-white text-black"
                     >
                       {st.playing ? (
@@ -261,7 +277,7 @@ function PanelBody({ sync, role, theme, onClose }) {
                     <button
                       type="button"
                       onClick={() => sync.sendCommand("next")}
-                      aria-label={`${peerLabel}'da sonraki şarkı`}
+                      aria-label={`${loc(peerLabel)} sonraki şarkı`}
                       className="w-10 h-10 flex items-center justify-center rounded-full text-white/70 hover:text-white active:bg-white/10"
                     >
                       <SkipForward size={18} className="fill-current" />
@@ -269,7 +285,7 @@ function PanelBody({ sync, role, theme, onClose }) {
                   </div>
                 </>
               ) : (
-                <p className="text-[12px] text-white/45">{peerLabel}'da şu an şarkı yok.</p>
+                <p className="text-[12px] text-white/45">{loc(peerLabel)} şu an şarkı yok.</p>
               )
             ) : role === "pc" ? (
               <div className="text-[12px] text-white/50 space-y-1">
@@ -341,6 +357,12 @@ function PanelBody({ sync, role, theme, onClose }) {
             )}
           </div>
 
+          {sync.peerOnline && (
+            <PlaybackTarget sync={sync} role={role} theme={theme} transfer={transfer} />
+          )}
+
+          <CloudSection sync={sync} role={role} theme={theme} />
+
           {/* Çalma listesi eşitleme */}
           <div className="mt-3 flex items-center gap-3">
             <button
@@ -363,6 +385,281 @@ function PanelBody({ sync, role, theme, onClose }) {
   );
 }
 
+/** Çalma cihazı seçimi + çalanı cihazlar arasında aktarma. */
+function PlaybackTarget({ sync, role, theme, transfer }) {
+  const here = role === "pc" ? "Bu PC" : "Bu telefon";
+  const peer = role === "pc" ? "Telefon" : "PC";
+  const HereIcon = role === "pc" ? Monitor : Smartphone;
+  const PeerIcon = role === "pc" ? Smartphone : Monitor;
+  const opt = (value, label, Icon) => (
+    <button
+      type="button"
+      onClick={() => sync.setTarget(value)}
+      aria-pressed={sync.target === value}
+      className={`flex-1 h-10 rounded-lg text-[13px] font-medium flex items-center justify-center gap-2 transition-colors ${
+        sync.target === value ? `${theme.accentBg} text-white` : "bg-white/[0.05] text-white/65"
+      }`}
+    >
+      <Icon size={14} />
+      {label}
+    </button>
+  );
+  return (
+    <div className="mt-3">
+      <p className="text-[11px] uppercase tracking-wider text-white/40 mb-1.5">Çalma cihazı</p>
+      <div className="flex gap-2">
+        {opt("local", here, HereIcon)}
+        {opt("peer", peer, PeerIcon)}
+      </div>
+      <p className="mt-1.5 text-[11px] text-white/40">
+        {sync.target === "peer"
+          ? `Seçtiğin şarkılar ve tüm tuşlar ${peer.toLowerCase() === "pc" ? "PC'yi" : "telefonu"} yönetir; bu cihaz kumanda olur.`
+          : "Şarkılar bu cihazda çalar."}
+      </p>
+      {transfer && (
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={!transfer.hasLocalTrack}
+            onClick={() => transfer.toPeer()}
+            className="h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.09] text-[12px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35"
+          >
+            <ArrowLeftRight size={13} />
+            Çalanı {peer === "PC" ? "PC'ye" : "telefona"} aktar
+          </button>
+          <button
+            type="button"
+            disabled={!sync.peerState?.track}
+            onClick={() => transfer.here()}
+            className="h-10 rounded-lg bg-white/[0.06] hover:bg-white/[0.09] text-[12px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-35"
+          >
+            <ArrowLeftRight size={13} />
+            {peer === "PC" ? "PC'dekini" : "Telefondakini"} buraya al
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Karşı cihaz çalma cihazı seçiliyken gösterilen kumanda şeridi
+ * (telefonda mini oynatıcının yerine, PC'de alt çubuğun üstünde).
+ */
+export function RemoteBar({ sync, role, theme, transfer, className = "" }) {
+  const [, force] = useState(0);
+  useEffect(() => {
+    if (!sync.remoteActive || !sync.peerState?.playing) return;
+    const iv = setInterval(() => force((x) => x + 1), 1000);
+    return () => clearInterval(iv);
+  }, [sync.remoteActive, sync.peerState?.playing]);
+  if (!sync.remoteActive) return null;
+
+  const peer = sync.peerName || (role === "pc" ? "Telefon" : "PC");
+  const st = sync.peerState;
+  const t = st?.track;
+  const pos = peerPosition(st);
+  const dur = Number(st?.duration) || 0;
+  const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
+  const PeerIcon = role === "pc" ? Smartphone : Monitor;
+
+  return (
+    <div
+      className={`relative flex items-center gap-2 p-2 rounded-2xl border border-white/[0.08] ${theme.panelBg} overflow-hidden text-white ${className}`}
+    >
+      {coverOf(t) ? (
+        <img src={coverOf(t)} alt="" className="w-10 h-10 rounded-lg object-cover bg-white/5 shrink-0" />
+      ) : (
+        <div className="w-10 h-10 rounded-lg bg-white/5 shrink-0 flex items-center justify-center">
+          <PeerIcon size={16} className="text-white/40" />
+        </div>
+      )}
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-semibold truncate">{t?.title || `${loc(peer)} şarkı yok`}</p>
+        <p className={`text-[11px] truncate flex items-center gap-1 ${theme.accentText}`}>
+          <Volume2 size={11} className="shrink-0" />
+          {t ? `${loc(peer)} ${st?.playing ? "çalıyor" : "duraklatıldı"} · ${t.artist || ""}` : `Kumanda: ${peer}`}
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={() => sync.sendCommand("prev")}
+        aria-label={`${loc(peer)} önceki`}
+        className="w-9 h-11 flex items-center justify-center text-white/70 shrink-0"
+      >
+        <SkipBack size={17} className="fill-current" />
+      </button>
+      <button
+        type="button"
+        onClick={() => sync.sendCommand(st?.playing ? "pause" : "play")}
+        aria-label={st?.playing ? `${loc(peer)} durdur` : `${loc(peer)} çal`}
+        className="w-11 h-11 rounded-full bg-white text-black flex items-center justify-center shrink-0"
+      >
+        {st?.playing ? <Pause size={18} className="fill-current" /> : <Play size={18} className="fill-current ml-0.5" />}
+      </button>
+      <button
+        type="button"
+        onClick={() => sync.sendCommand("next")}
+        aria-label={`${loc(peer)} sonraki`}
+        className="w-9 h-11 flex items-center justify-center text-white/70 shrink-0"
+      >
+        <SkipForward size={17} className="fill-current" />
+      </button>
+      <button
+        type="button"
+        onClick={() => (t && transfer ? transfer.here() : sync.setTarget("local"))}
+        title={t ? "Buraya al" : "Bu cihaza dön"}
+        aria-label={t ? "Çalanı bu cihaza al" : "Bu cihaza dön"}
+        className="h-9 px-2.5 rounded-lg bg-white/10 text-[11px] font-semibold shrink-0"
+      >
+        {t ? "Buraya al" : "Buraya dön"}
+      </button>
+      <div className="absolute left-3 right-3 bottom-0 h-0.5 bg-white/10" aria-hidden="true">
+        <div className={`h-full ${theme.accentBg}`} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+/** Karşı cihaz bağlıyken mini oynatıcının üstünde: "Bu telefonda çalıyor · PC'de çal". */
+export function DeviceChip({ sync, role, theme, transfer, className = "" }) {
+  if (!sync.peerOnline || sync.remoteActive) return null;
+  const here = role === "pc" ? "bu PC'de" : "bu telefonda";
+  const peer = role === "pc" ? "Telefon" : "PC";
+  const PeerIcon = role === "pc" ? Smartphone : Monitor;
+  return (
+    <div className={`flex items-center gap-2 px-1 text-[12px] ${className}`}>
+      <span className="text-white/45 truncate">Çalma cihazı: {here}</span>
+      <button
+        type="button"
+        onClick={() => transfer?.toPeer({ onlyIfPlaying: true })}
+        className={`ml-auto shrink-0 h-7 px-2.5 rounded-full flex items-center gap-1.5 font-semibold bg-white/[0.07] ${theme.accentText}`}
+      >
+        <PeerIcon size={12} />
+        {peer === "PC" ? "PC'de çal" : "Telefonda çal"}
+      </button>
+    </div>
+  );
+}
+
+/** Farklı ağlardayken eşleştirme koduyla bulut üzerinden eşitleme. */
+function CloudSection({ sync, role, theme }) {
+  const [input, setInput] = useState("");
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const peerLabel = role === "pc" ? "Telefon" : "PC";
+
+  if (!sync.cloudCode) {
+    return (
+      <div className="mt-3 rounded-xl bg-white/[0.04] border border-white/[0.06] p-3">
+        <div className="flex items-center gap-2 mb-1.5">
+          <Globe size={14} className="text-white/50" />
+          <span className="text-[13px] font-medium">İnternet üzerinden</span>
+        </div>
+        <p className="text-[12px] text-white/50 mb-2.5">
+          Farklı ağlardayken de (ör. telefon mobil veride) eşitlemek için iki cihazı bir kodla
+          eşleştir. Veriler şifreli gider; kodu bilmeyen kimse göremez.
+        </p>
+        <button
+          type="button"
+          onClick={() => sync.createCloudCode()}
+          className={`w-full h-10 rounded-lg text-[13px] font-semibold text-white ${theme.accentBg}`}
+        >
+          Eşleştirme kodu oluştur
+        </button>
+        <form
+          className="mt-2 flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (sync.setCloudCode(input)) {
+              setInput("");
+              setError("");
+            } else {
+              setError("Kod 10 karakter olmalı (ör. K7M2Q-9XAWB).");
+            }
+          }}
+        >
+          <input
+            value={input}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setError("");
+            }}
+            placeholder="Kodu gir"
+            autoCapitalize="characters"
+            autoCorrect="off"
+            spellCheck={false}
+            className="flex-1 min-w-0 h-10 px-3 rounded-lg bg-white/[0.06] border border-white/[0.08] text-[14px] font-mono uppercase tracking-wider focus:outline-none"
+          />
+          <button type="submit" className="h-10 px-3 rounded-lg bg-white/[0.1] text-[13px] font-medium">
+            Eşleştir
+          </button>
+        </form>
+        {error && <p className="mt-1.5 text-[11px] text-red-300">{error}</p>}
+      </div>
+    );
+  }
+
+  const status =
+    sync.cloudStatus !== "online"
+      ? "Sunucuya bağlanıyor…"
+      : sync.cloudPeerOnline
+      ? `${peerLabel} internetten bağlı`
+      : `Sunucuya bağlı · ${peerLabel.toLowerCase()} bekleniyor`;
+
+  return (
+    <div className="mt-3 rounded-xl bg-white/[0.04] border border-white/[0.06] p-3">
+      <div className="flex items-center gap-2 mb-2">
+        <Globe size={14} className={sync.cloudPeerOnline ? theme.accentText : "text-white/50"} />
+        <span className="text-[13px] font-medium">İnternet üzerinden</span>
+        <span
+          className={`ml-auto w-1.5 h-1.5 rounded-full ${
+            sync.cloudStatus !== "online"
+              ? "bg-amber-400 animate-pulse"
+              : sync.cloudPeerOnline
+              ? "bg-emerald-400"
+              : "bg-white/30"
+          }`}
+        />
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="flex-1 font-mono text-[18px] tracking-[0.12em] select-all">
+          {formatCode(sync.cloudCode)}
+        </span>
+        <button
+          type="button"
+          title="Kodu kopyala"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(formatCode(sync.cloudCode));
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1500);
+            } catch {
+              /* ignore */
+            }
+          }}
+          className="p-2 rounded-lg text-white/60 hover:text-white active:bg-white/10"
+        >
+          {copied ? <span className="text-[11px]">Kopyalandı</span> : <Copy size={14} />}
+        </button>
+      </div>
+      <p className="mt-1 text-[11px] text-white/45">{status}</p>
+      <p className="mt-1 text-[11px] text-white/35">
+        Bu kodu {role === "pc" ? "telefondaki" : "PC'deki"} Mihon'da Cihazlar → "Kodu gir" alanına yaz.
+      </p>
+      <button
+        type="button"
+        onClick={() => {
+          if (window.confirm("Bu cihazın internet eşleştirmesi kaldırılsın mı?")) sync.clearCloudCode();
+        }}
+        className="mt-2 text-[12px] text-white/45 hover:text-white underline underline-offset-2"
+      >
+        Eşleştirmeyi kaldır
+      </button>
+    </div>
+  );
+}
+
 /** İki cihaz aynı anda çalıyorsa çıkan uyarı şeridi. */
 export function BothPlayingBanner({ sync, role, theme, onPauseHere, className = "" }) {
   if (!sync.bothPlaying) return null;
@@ -381,7 +678,7 @@ export function BothPlayingBanner({ sync, role, theme, onPauseHere, className = 
         onClick={() => sync.sendCommand("pause")}
         className={`shrink-0 h-8 px-2.5 rounded-lg font-semibold text-white ${theme.accentBg}`}
       >
-        {peer}'da durdur
+        {loc(peer)} durdur
       </button>
       <button
         type="button"

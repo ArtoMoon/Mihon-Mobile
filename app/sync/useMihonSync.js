@@ -12,11 +12,21 @@
 // ============================================================================
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  cloudBase,
+  generateCode,
+  normalizeCode,
+  deriveRoom,
+  seal,
+  open,
+  roomSocketUrl,
+} from "./cloud";
 
 const POLL_MS = 1000;
 const META_KEY = "mihon_sync_meta";
 const HOST_KEY = "mihon_sync_host";
 const ENABLED_KEY = "mihon_sync_enabled";
+const CLOUD_CODE_KEY = "mihon_cloud_code";
 const TOMBSTONE_TTL_MS = 120 * 24 * 60 * 60 * 1000; // silinen listeler 120 gün hatırlanır
 
 function invoke(cmd, args) {
@@ -132,6 +142,26 @@ function sameKeySet(a, b) {
   return ka.length === kb.length && ka.every((k, i) => k === kb[i]);
 }
 
+/** Bu cihazın çalma durumunu karşı tarafa gönderilecek biçime getir. */
+function buildState(L) {
+  const t = L.currentTrack;
+  const prog = L.getProgress?.() || {};
+  return t
+    ? {
+        track: {
+          id: t.id,
+          title: t.title || "",
+          artist: t.artist || "",
+          thumbnail: t.thumbnail || "",
+        },
+        playing: Boolean(L.isPlaying),
+        position: Number(prog.position) || 0,
+        duration: Number(prog.duration) || Number(t.duration_sec) || 0,
+        at: Date.now(),
+      }
+    : { track: null, playing: false, position: 0, duration: 0, at: Date.now() };
+}
+
 /**
  * @param {object} o
  * @param {"pc"|"phone"} o.role
@@ -165,6 +195,13 @@ export function useMihonSync({
   const [selfInfo, setSelfInfo] = useState({ name: "", addresses: [] });
   const [isDiscovering, setIsDiscovering] = useState(false);
   const [lastSyncAt, setLastSyncAt] = useState(0);
+  // Bulut (farklı ağlar)
+  const [cloudCode, setCloudCodeState] = useState("");
+  const [cloudStatus, setCloudStatus] = useState("off"); // off | connecting | online
+  const [cloudPeerOnline, setCloudPeerOnline] = useState(false);
+  const [cloudPeerState, setCloudPeerState] = useState(null);
+  // Çalma cihazı: "local" = bu cihaz, "peer" = karşı cihaz (bu cihaz kumanda olur)
+  const [target, setTargetState] = useState("local");
 
   const metaRef = useRef(null);
   const dirtyRef = useRef(true);
@@ -172,6 +209,10 @@ export function useMihonSync({
   const peerOnlineRef = useRef(false);
   const hostRef = useRef("");
   const lastDiscoverRef = useRef(0);
+  const cloudDirtyRef = useRef(true);
+  const wsRef = useRef(null);
+  const roomKeyRef = useRef(null);
+  const lastCloudStateRef = useRef(null);
 
   // En güncel değerler (zamanlayıcı kapanışı eskimesin)
   const live = useRef({});
@@ -195,6 +236,8 @@ export function useMihonSync({
       const h = localStorage.getItem(HOST_KEY) || "";
       hostRef.current = h;
       setHostState(h);
+      const c = normalizeCode(localStorage.getItem(CLOUD_CODE_KEY) || "");
+      if (c) setCloudCodeState(c);
     } catch {
       /* ignore */
     }
@@ -253,6 +296,7 @@ export function useMihonSync({
     if (changed) {
       saveMeta(meta);
       dirtyRef.current = true;
+      cloudDirtyRef.current = true;
     }
   }, [playlists, libraryReady]);
 
@@ -275,7 +319,10 @@ export function useMihonSync({
       );
     }
     // Karşı tarafta olmayan bir şey bizde varsa onlara da gönder.
-    if (!sameKeySet(lib.playlists, merged.playlists)) dirtyRef.current = true;
+    if (!sameKeySet(lib.playlists, merged.playlists)) {
+      dirtyRef.current = true;
+      cloudDirtyRef.current = true;
+    }
     setLastSyncAt(Date.now());
   }, []);
 
@@ -319,22 +366,7 @@ export function useMihonSync({
           if (Date.now() - lastDiscoverRef.current > 10000) await discover();
           if (!hostRef.current) return;
         }
-        const t = L.currentTrack;
-        const prog = L.getProgress?.() || {};
-        const state = t
-          ? {
-              track: {
-                id: t.id,
-                title: t.title || "",
-                artist: t.artist || "",
-                thumbnail: t.thumbnail || "",
-              },
-              playing: Boolean(L.isPlaying),
-              position: Number(prog.position) || 0,
-              duration: Number(prog.duration) || Number(t.duration_sec) || 0,
-              at: Date.now(),
-            }
-          : { track: null, playing: false, position: 0, duration: 0, at: Date.now() };
+        const state = buildState(L);
 
         const commands = outboxRef.current.splice(0);
         let library = null;
@@ -389,16 +421,214 @@ export function useMihonSync({
     };
   }, [enabled, role, discover, applyRemoteLibrary]);
 
-  const sendCommand = useCallback((action) => {
-    outboxRef.current.push({ action, at: Date.now() });
+  // ---------------------------------------------------------------------
+  // Bulut eşitleme: eşleştirme koduyla Cloudflare üzerinden, şifreli
+  // ---------------------------------------------------------------------
+  const setCloudCode = useCallback((input) => {
+    const c = normalizeCode(input);
+    if (!c) return false;
+    setCloudCodeState(c);
+    try {
+      localStorage.setItem(CLOUD_CODE_KEY, c);
+    } catch {
+      /* ignore */
+    }
+    return true;
+  }, []);
+
+  const createCloudCode = useCallback(() => {
+    const c = generateCode();
+    setCloudCode(c);
+    return c;
+  }, [setCloudCode]);
+
+  const clearCloudCode = useCallback(() => {
+    setCloudCodeState("");
+    try {
+      localStorage.removeItem(CLOUD_CODE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // Sunucuya bağlan, gelenleri işle, koparsa artan aralıklarla yeniden dene.
+  useEffect(() => {
+    if (!enabled || !cloudCode) {
+      setCloudStatus("off");
+      setCloudPeerOnline(false);
+      setCloudPeerState(null);
+      return;
+    }
+    const other = role === "pc" ? "phone" : "pc";
+    let stopped = false;
+    let ws = null;
+    let retry = 0;
+    let retryTimer = null;
+    let pingTimer = null;
+
+    const connect = async () => {
+      if (stopped) return;
+      setCloudStatus("connecting");
+      let room;
+      try {
+        room = await deriveRoom(cloudCode);
+      } catch {
+        return;
+      }
+      if (stopped) return;
+      roomKeyRef.current = room.key;
+      ws = new WebSocket(roomSocketUrl(cloudBase(), room.roomId, role));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        retry = 0;
+        setCloudStatus("online");
+        cloudDirtyRef.current = true;
+        lastCloudStateRef.current = null;
+        pingTimer = setInterval(() => {
+          try {
+            ws.send("ping");
+          } catch {
+            /* ignore */
+          }
+        }, 30000);
+      };
+
+      ws.onmessage = async (e) => {
+        if (e.data === "pong") return;
+        let m;
+        try {
+          m = JSON.parse(e.data);
+        } catch {
+          return;
+        }
+        if (m.t === "presence") {
+          setCloudPeerOnline(Array.isArray(m.devs) && m.devs.includes(other));
+          return;
+        }
+        if (m.from === role && m.t !== "lib") return;
+        let data;
+        try {
+          data = await open(room.key, m.data);
+        } catch {
+          return; // başka koddan / bozuk veri
+        }
+        if (m.t === "state") setCloudPeerState(data);
+        else if (m.t === "cmd") {
+          if (typeof data?.action === "string") live.current.onCommand?.(data.action, data);
+        } else if (m.t === "lib") applyRemoteLibrary(data);
+      };
+
+      ws.onclose = (ev) => {
+        clearInterval(pingTimer);
+        if (wsRef.current === ws) wsRef.current = null;
+        setCloudPeerOnline(false);
+        if (stopped) return;
+        setCloudStatus("connecting");
+        retry += 1;
+        // 4000: aynı cihaz başka yerden bağlandı; birbirini düşürmesinler diye uzun bekle.
+        const wait = ev.code === 4000 ? 60000 : Math.min(30000, 1000 * 2 ** Math.min(retry, 5));
+        retryTimer = setTimeout(connect, wait);
+      };
+      ws.onerror = () => {};
+    };
+
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(retryTimer);
+      clearInterval(pingTimer);
+      try {
+        ws?.close();
+      } catch {
+        /* ignore */
+      }
+      wsRef.current = null;
+      roomKeyRef.current = null;
+    };
+  }, [enabled, cloudCode, role, applyRemoteLibrary]);
+
+  // Buluta yalnızca değişiklik olunca gönder (ücretsiz kota için):
+  // şarkı değişti, çal/durdur, ileri-geri sarma veya çalma listesi değişikliği.
+  useEffect(() => {
+    if (!enabled || !cloudCode) return;
+    const iv = setInterval(async () => {
+      const ws = wsRef.current;
+      const key = roomKeyRef.current;
+      if (!ws || ws.readyState !== 1 || !key) return;
+      const L = live.current;
+      const state = buildState(L);
+      const sig = state.track ? `${state.track.id}|${state.playing}` : "none";
+      const last = lastCloudStateRef.current;
+      let jumped = false;
+      if (last && last.sig === sig && state.track) {
+        const expected = last.position + (state.playing ? (Date.now() - last.at) / 1000 : 0);
+        jumped = Math.abs(expected - state.position) > 4;
+      }
+      try {
+        if (!last || last.sig !== sig || jumped) {
+          lastCloudStateRef.current = { sig, position: state.position, at: Date.now() };
+          ws.send(JSON.stringify({ t: "state", data: await seal(key, state) }));
+        }
+        if (cloudDirtyRef.current && L.libraryReady) {
+          cloudDirtyRef.current = false;
+          if (!metaRef.current) metaRef.current = loadMeta();
+          const lib = { playlists: L.playlists || [], meta: metaRef.current };
+          ws.send(JSON.stringify({ t: "lib", data: await seal(key, lib) }));
+        }
+      } catch {
+        /* bağlantı koptu; yeniden bağlanınca tekrar gönderilir */
+      }
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [enabled, cloudCode]);
+
+  const sendCommand = useCallback(async (action, extra = {}) => {
+    const cmd = { ...extra, action, at: Date.now() };
+    // Aynı ağdaysak doğrudan, değilsek bulut üzerinden.
+    if (peerOnlineRef.current) {
+      outboxRef.current.push(cmd);
+      return;
+    }
+    const ws = wsRef.current;
+    const key = roomKeyRef.current;
+    if (ws && ws.readyState === 1 && key) {
+      try {
+        ws.send(JSON.stringify({ t: "cmd", data: await seal(key, cmd) }));
+      } catch {
+        /* ignore */
+      }
+    }
   }, []);
 
   const syncPlaylistsNow = useCallback(() => {
     dirtyRef.current = true;
+    cloudDirtyRef.current = true;
     live.current.notify?.("Çalma listeleri gönderiliyor…");
   }, []);
 
-  const bothPlaying = Boolean(peerOnline && isPlaying && peerState?.playing);
+  const cloudPeerLive = cloudStatus === "online" && cloudPeerOnline;
+  const anyOnline = peerOnline || cloudPeerLive;
+  const shownState = peerOnline ? peerState : cloudPeerLive ? cloudPeerState : null;
+  const shownName = peerOnline ? peerName : cloudPeerLive ? (role === "pc" ? "Telefon" : "PC") : peerName;
+  const via = peerOnline ? "lan" : cloudPeerLive ? "cloud" : null;
+  const remoteActive = target === "peer" && anyOnline;
+  const bothPlaying = Boolean(!remoteActive && anyOnline && isPlaying && shownState?.playing);
+
+  const setTarget = useCallback((t) => setTargetState(t === "peer" ? "peer" : "local"), []);
+
+  // Karşı cihaz seçiliyken bağlantı koparsa (kısa kopmalara 6 sn tolerans) bu cihaza dön.
+  useEffect(() => {
+    if (target !== "peer" || anyOnline) return;
+    const t = setTimeout(() => {
+      setTargetState("local");
+      live.current.notify?.(
+        `${role === "pc" ? "Telefon" : "PC"} bağlantısı koptu; çalma bu cihaza döndü`,
+        true
+      );
+    }, 6000);
+    return () => clearTimeout(t);
+  }, [target, anyOnline, role]);
 
   return {
     enabled,
@@ -407,11 +637,21 @@ export function useMihonSync({
     setHost,
     discover,
     isDiscovering,
-    peerOnline,
-    peerName,
-    peerState,
+    peerOnline: anyOnline,
+    peerName: shownName,
+    peerState: shownState,
+    via,
     selfInfo,
+    cloudCode,
+    cloudStatus,
+    cloudPeerOnline: cloudPeerLive,
+    setCloudCode,
+    createCloudCode,
+    clearCloudCode,
     bothPlaying,
+    target,
+    setTarget,
+    remoteActive,
     sendCommand,
     syncPlaylistsNow,
     lastSyncAt,
