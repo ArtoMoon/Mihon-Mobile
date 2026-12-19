@@ -578,7 +578,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(target_os = "android")]
 const DEFAULT_GITHUB_REPO: &str = "ArtoMoon/Mihon-Mobile";
 #[cfg(target_os = "android")]
-const APP_VERSION: &str = "0.3.1";
+const APP_VERSION: &str = "0.4.0";
 /// Sürümle birlikte yayınlanan kurulum dosyasının uzantısı.
 #[cfg(not(target_os = "android"))]
 const INSTALLER_EXT: &str = ".exe";

@@ -2548,7 +2548,7 @@ export default function HeliosApp() {
                       ? "..."
                       : updateInfo?.has_update
                       ? `v${updateInfo.latest_version}`
-                      : `v${updateInfo?.current_version || "0.3.1"}`}
+                      : `v${updateInfo?.current_version || "0.4.0"}`}
                   </button>
                   <button
                     type="button"
